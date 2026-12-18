@@ -13,6 +13,18 @@ Endpoint POST /notificar-chamada, chamado pela app de quem liga:
     Push FCM data-only {tipo: chamada, remetenteUid, nome, chatID,
     timestamp}, prioridade alta Android e ttl de 75s.
 
+Endpoint POST /notificar-reacao, chamado pela app de quem reage:
+    Body JSON: {"remetenteUid": "...", "destinatarioUid": "...",
+                "emoji": "...", "origem": "privado"|"global",
+                "texto": "...", "chaveAviso": "...",
+                "timestamp": 1234567890}
+    So envia depois de confirmar em
+    notificacoes/<destinatario>/<chaveAviso> que tipo="reacao",
+    de=<remetente> e timestamp corresponde (segundos ou milissegundos).
+    Push FCM data-only {tipo: reacao, remetenteUid, destinatarioUid,
+    nome, emoji, origem, texto, chaveAviso, timestamp}, prioridade
+    alta Android.
+
 Seguranca (sem API key na app, de proposito):
 - Nao ha segredo embutido na app: qualquer chave dentro do APK pode
   ser extraida. Em vez disso, o servidor so envia depois de confirmar
@@ -51,6 +63,7 @@ if _sa:
 
 _ultimo_push = {}  # (destinatario, remetente) -> timestamp ja enviado
 _ultimo_push_chamada = {}  # (destinatario, remetente) -> timestamp ja enviado
+_ultimo_push_reacao = {}  # (destinatario, chaveAviso) -> timestamp ja enviado
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -134,8 +147,57 @@ def enviar_push_chamada(remetente, destinatario, chat_id, timestamp):
     return 200, "push de chamada enviado"
 
 
+def enviar_push_reacao(remetente, destinatario, emoji, origem, texto,
+                       chave_aviso, timestamp):
+    """Devolve (status_http, mensagem)."""
+    if not _sa:
+        return 503, "servidor sem FIREBASE_SERVICE_ACCOUNT_JSON"
+    aviso = db.reference(
+        f"notificacoes/{destinatario}/{chave_aviso}").get() or {}
+    if not isinstance(aviso, dict):
+        return 409, "reacao nao corresponde"
+    try:
+        ts = int(aviso.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        return 409, "reacao nao corresponde"
+    # timestamp pode vir em segundos ou milissegundos, como na chamada.
+    if (aviso.get("tipo") != "reacao"
+            or aviso.get("de") != remetente
+            or not (ts == int(timestamp)
+                    or ts == int(timestamp) * 1000
+                    or ts * 1000 == int(timestamp))):
+        return 409, "reacao nao corresponde"
+    chave = (destinatario, chave_aviso)
+    if _ultimo_push_reacao.get(chave) == int(timestamp):
+        return 200, "push de reacao ja enviado para este timestamp"
+    token = db.reference(f"dados/{destinatario}/fcmToken").get()
+    if not isinstance(token, str) or not token.strip():
+        return 404, "destinatario ainda sem token FCM"
+    nome = db.reference(f"dados/{remetente}/nome").get() or "MozPar"
+    mensagem = messaging.Message(
+        token=token,
+        data={"tipo": "reacao", "remetenteUid": remetente,
+              "destinatarioUid": destinatario, "nome": str(nome),
+              "emoji": str(emoji)[:32], "origem": str(origem),
+              "texto": str(texto or "")[:200],
+              "chaveAviso": str(chave_aviso),
+              "timestamp": str(timestamp)},
+        android=messaging.AndroidConfig(priority="high"))
+    try:
+        messaging.send(mensagem)
+    except messaging.UnregisteredError:
+        db.reference(f"dados/{destinatario}/fcmToken").delete()
+        return 404, "token invalido removido"
+    except Exception:
+        return 502, "falha ao enviar push de reacao"
+    _ultimo_push_reacao[chave] = int(timestamp)
+    return 200, "push de reacao enviado"
+
+
 _pedidos = {}  # ip -> [timestamps dos pedidos recentes]
 _UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# Chave segura de caminho Firebase: sem / . $ # [ ] nem controlos.
+_CHAVE_AVISO = re.compile(r"^[^/.$#\[\]\x00-\x1f\x7f]{1,256}$")
 
 
 def _dentro_do_limite(ip):
@@ -162,7 +224,8 @@ class Handler(BaseHTTPRequestHandler):
             self._responder(404, "nao encontrado")
 
     def do_POST(self):
-        if self.path not in ("/notificar", "/notificar-chamada"):
+        if self.path not in ("/notificar", "/notificar-chamada",
+                             "/notificar-reacao"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -171,9 +234,50 @@ class Handler(BaseHTTPRequestHandler):
             if tamanho > 4096:
                 return self._responder(400, "pedido demasiado grande")
             dados = json.loads(self.rfile.read(tamanho) or b"{}")
+            if not isinstance(dados, dict):
+                return self._responder(400, "pedido invalido")
             if not (_UID.match(str(dados.get("remetenteUid", "")))
                     and _UID.match(str(dados.get("destinatarioUid", "")))):
                 return self._responder(400, "uid invalido")
+            if self.path == "/notificar-reacao":
+                if dados["remetenteUid"] == dados["destinatarioUid"]:
+                    return self._responder(
+                        400, "remetente igual ao destinatario")
+                emoji = dados.get("emoji")
+                if not isinstance(emoji, str) or not emoji.strip():
+                    return self._responder(400, "emoji invalido")
+                origem = dados.get("origem")
+                if origem not in ("privado", "global"):
+                    return self._responder(400, "origem invalida")
+                texto = dados.get("texto", "")
+                if not isinstance(texto, str):
+                    return self._responder(400, "texto invalido")
+                chave_aviso = dados.get("chaveAviso")
+                if (not isinstance(chave_aviso, str)
+                        or not _CHAVE_AVISO.match(chave_aviso)):
+                    return self._responder(400, "chaveAviso invalida")
+                timestamp_bruto = dados.get("timestamp")
+                if isinstance(timestamp_bruto, bool):
+                    return self._responder(400, "timestamp invalido")
+                try:
+                    timestamp = int(timestamp_bruto)
+                except (TypeError, ValueError):
+                    return self._responder(400, "timestamp invalido")
+                if timestamp <= 0:
+                    return self._responder(400, "timestamp invalido")
+                try:
+                    status, mensagem = enviar_push_reacao(
+                        str(dados["remetenteUid"]),
+                        str(dados["destinatarioUid"]),
+                        emoji,
+                        origem,
+                        texto,
+                        chave_aviso,
+                        timestamp,
+                    )
+                except Exception:  # sem expor detalhes/segredos
+                    return self._responder(500, "erro interno")
+                return self._responder(status, mensagem)
             if self.path == "/notificar-chamada":
                 chat_id = dados.get("chatID")
                 if (not isinstance(chat_id, str) or not chat_id.strip()
