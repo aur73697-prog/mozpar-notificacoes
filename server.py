@@ -33,6 +33,15 @@ Confirma em PapoGlobal/mensagens/CHAVE o remetente (ID) e o timestamp;
 nome/texto verdadeiros vem da base. Envia push data-only de prioridade
 alta Android para o topico FCM mozpar_global (tipo "global").
 
+Endpoint POST /notificar-resposta-global
+Corpo JSON: {"remetenteUid": "...", "destinatarioUid": "...",
+             "texto": "...", "chaveAviso": "...", "timestamp": 1234567890}
+Confirma em notificacoes/DESTINATARIO/CHAVEAVISO que tipo="resposta",
+origem="global", de=remetente e timestamp corresponde (s ou ms); texto
+verdadeiro vem do aviso. Push data-only de prioridade alta Android para
+o token do destinatario (tipo "resposta_global"). O push global inclui
+tambem respUid da mensagem.
+
 Seguranca (sem API key na app, de proposito):
 - Nao ha segredo embutido na app: qualquer chave dentro do APK pode
   ser extraida. Em vez disso, o servidor so envia depois de confirmar
@@ -74,6 +83,7 @@ _ultimo_push = {}  # (destinatario, remetente) -> timestamp ja enviado
 _ultimo_push_chamada = {}  # (destinatario, remetente) -> timestamp ja enviado
 _ultimo_push_reacao = {}  # (destinatario, chaveAviso) -> timestamp ja enviado
 _ultimo_push_global = {}  # chaveMensagem -> timestamp ja enviado
+_ultimo_push_resposta_global = {}  # (destinatario, chaveAviso) -> timestamp
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -230,6 +240,7 @@ def enviar_push_global(remetente, chave_mensagem, timestamp):
         data={
             "tipo": "global",
             "remetenteUid": remetente,
+            "respUid": str(msg.get("respUid") or ""),
             "nome": nome,
             "texto": texto,
             "timestamp": str(timestamp),
@@ -242,6 +253,58 @@ def enviar_push_global(remetente, chave_mensagem, timestamp):
         return 502, "falha ao enviar push global"
     _ultimo_push_global[chave_mensagem] = int(timestamp)
     return 200, "push global enviado"
+
+
+def enviar_push_resposta_global(remetente, destinatario, chave_aviso, timestamp):
+    """Devolve (status_http, mensagem)."""
+    if not _sa:
+        return 503, "servidor sem FIREBASE_SERVICE_ACCOUNT_JSON"
+    aviso = db.reference(
+        f"notificacoes/{destinatario}/{chave_aviso}").get() or {}
+    if not isinstance(aviso, dict) or not aviso:
+        return 409, "aviso nao encontrado"
+    if aviso.get("tipo") != "resposta":
+        return 409, "tipo nao bate"
+    if aviso.get("origem") != "global":
+        return 409, "origem nao bate"
+    if aviso.get("de") != remetente:
+        return 409, "remetente nao bate"
+    try:
+        ts = int(aviso.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        return 409, "timestamp nao bate"
+    if not (ts == int(timestamp) or ts == int(timestamp) * 1000
+            or ts * 1000 == int(timestamp)):
+        return 409, "timestamp nao bate"
+    chave = (destinatario, chave_aviso)
+    if _ultimo_push_resposta_global.get(chave) == int(timestamp):
+        return 200, "push de resposta global ja enviado para este timestamp"
+    token = db.reference(f"dados/{destinatario}/fcmToken").get()
+    if not isinstance(token, str) or not token.strip():
+        return 404, "destinatario ainda sem token FCM"
+    nome = db.reference(f"dados/{remetente}/nome").get() or "MozPar"
+    mensagem = messaging.Message(
+        token=token,
+        data={
+            "tipo": "resposta_global",
+            "remetenteUid": remetente,
+            "destinatarioUid": destinatario,
+            "nome": str(nome),
+            "texto": str(aviso.get("texto") or "Nova mensagem")[:200],
+            "chaveAviso": chave_aviso,
+            "timestamp": str(timestamp),
+        },
+        android=messaging.AndroidConfig(priority="high"),
+    )
+    try:
+        messaging.send(mensagem)
+    except messaging.UnregisteredError:
+        db.reference(f"dados/{destinatario}/fcmToken").delete()
+        return 404, "token invalido removido"
+    except Exception:
+        return 502, "falha ao enviar push de resposta global"
+    _ultimo_push_resposta_global[chave] = int(timestamp)
+    return 200, "push de resposta global enviado"
 
 
 _pedidos = {}  # ip -> [timestamps dos pedidos recentes]
@@ -322,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/notificar-global"):
+                             "/notificar-reacao", "/assinar-foto", "/notificar-global", "/notificar-resposta-global"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -354,6 +417,23 @@ class Handler(BaseHTTPRequestHandler):
             if not (_UID.match(str(dados.get("remetenteUid", "")))
                     and _UID.match(str(dados.get("destinatarioUid", "")))):
                 return self._responder(400, "uid invalido")
+            if self.path == "/notificar-resposta-global":
+                if dados["remetenteUid"] == dados["destinatarioUid"]:
+                    return self._responder(400, "remetente igual ao destinatario")
+                chave_aviso = dados.get("chaveAviso")
+                if not isinstance(chave_aviso, str) or not re.fullmatch(
+                        r"[A-Za-z0-9_-]{1,200}", chave_aviso):
+                    return self._responder(400, "chaveAviso invalida")
+                timestamp = dados.get("timestamp")
+                if isinstance(timestamp, bool) or not isinstance(timestamp, int) or 1 > timestamp:
+                    return self._responder(400, "timestamp invalido")
+                try:
+                    status, mensagem = enviar_push_resposta_global(
+                        str(dados["remetenteUid"]), str(dados["destinatarioUid"]),
+                        chave_aviso, timestamp)
+                except Exception:
+                    return self._responder(500, "erro interno")
+                return self._responder(status, mensagem)
             if self.path == "/notificar-reacao":
                 if dados["remetenteUid"] == dados["destinatarioUid"]:
                     return self._responder(
