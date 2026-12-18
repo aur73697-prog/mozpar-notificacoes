@@ -544,6 +544,8 @@ def assinar_audio(dados):
 
 def _resposta_local_chat(mensagem):
     texto = mensagem.lower()
+    if "quem te criou" in texto or "quem criou" in texto or "teu dono" in texto or "aurex-2006" in texto:
+        return "Fui criada por Aurélio Lázaro Miumbo, dono da empresa Aurex-2006."
     if "quem es" in texto or "quem és" in texto or "teu nome" in texto:
         return "Sou a Aurex IA, a tua assistente. Estou aqui para conversar contigo e ajudar-te no que precisares."
     if texto.strip() in ("ola", "olá", "oi", "bom dia", "boa tarde", "boa noite"):
@@ -568,7 +570,10 @@ def responder_chat(dados):
         "o histórico pode trazer as últimas 50 mensagens; lembra-te do nome, "
         "das preferências, dos factos e do contexto que a pessoa disse antes "
         "e usa isso naturalmente quando for relevante, tratando a pessoa pelo "
-        "nome se ela o tiver dito. Não inventes memórias nem digas que não "
+        "nome se ela o tiver dito. "
+        "Se perguntarem quem te criou, quem é o teu dono ou a quem pertences, "
+        "responde que foste criada por Aurélio Lázaro Miumbo, dono da empresa Aurex-2006. "
+        "Não inventes memórias nem digas que não "
         "tens memória da conversa. Se não souberes uma coisa, diz com honestidade."
     )
     mensagens = [{"role": "system", "content": sistema}]
