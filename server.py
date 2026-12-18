@@ -337,21 +337,21 @@ class Handler(BaseHTTPRequestHandler):
                 status, corpo = assinar_foto(dados)
                 return self._responder_json(status, corpo)
             if self.path == "/notificar-global":
-            if not _UID.match(str(dados.get("remetenteUid", ""))):
-                return self._responder(400, "uid invalido")
-            chave_mensagem = dados.get("chaveMensagem")
-            if not isinstance(chave_mensagem, str) or not _UID.match(chave_mensagem):
-                return self._responder(400, "chaveMensagem invalida")
-            timestamp = dados.get("timestamp")
-            if isinstance(timestamp, bool) or not isinstance(timestamp, int) or 1 > timestamp:
-                return self._responder(400, "timestamp invalido")
-            try:
-                status, mensagem = enviar_push_global(
-                    str(dados["remetenteUid"]), chave_mensagem, timestamp)
-            except Exception:
-                return self._responder(500, "erro interno")
-            return self._responder(status, mensagem)
-        if not (_UID.match(str(dados.get("remetenteUid", "")))
+                if not _UID.match(str(dados.get("remetenteUid", ""))):
+                    return self._responder(400, "uid invalido")
+                chave_mensagem = dados.get("chaveMensagem")
+                if not isinstance(chave_mensagem, str) or not _UID.match(chave_mensagem):
+                    return self._responder(400, "chaveMensagem invalida")
+                timestamp = dados.get("timestamp")
+                if isinstance(timestamp, bool) or not isinstance(timestamp, int) or 1 > timestamp:
+                    return self._responder(400, "timestamp invalido")
+                try:
+                    status, mensagem = enviar_push_global(
+                        str(dados["remetenteUid"]), chave_mensagem, timestamp)
+                except Exception:
+                    return self._responder(500, "erro interno")
+                return self._responder(status, mensagem)
+            if not (_UID.match(str(dados.get("remetenteUid", "")))
                     and _UID.match(str(dados.get("destinatarioUid", "")))):
                 return self._responder(400, "uid invalido")
             if self.path == "/notificar-reacao":
