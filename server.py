@@ -81,6 +81,8 @@ import json
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -540,6 +542,66 @@ def assinar_audio(dados):
     }
 
 
+def _resposta_local_chat(mensagem):
+    texto = mensagem.lower()
+    if "quem es" in texto or "quem és" in texto or "teu nome" in texto:
+        return "Sou a Aurex IA, a tua assistente. Estou aqui para conversar contigo e ajudar-te no que precisares."
+    if texto.strip() in ("ola", "olá", "oi", "bom dia", "boa tarde", "boa noite"):
+        return "Olá! Sou a Aurex IA. Como posso ajudar-te hoje?"
+    if "obrigad" in texto:
+        return "De nada! Estou aqui para ajudar."
+    return "Estou aqui contigo. Neste momento não consegui ligar-me à minha IA, mas tenta outra vez daqui a pouco."
+
+
+def responder_chat(dados):
+    mensagem = dados.get("mensagem")
+    if not isinstance(mensagem, str) or not mensagem.strip():
+        return 400, {"resposta": "Escreve uma mensagem para eu responder.", "modo": "local"}
+    mensagem = mensagem.strip()[:4000]
+    historico = dados.get("historico")
+    if not isinstance(historico, list):
+        historico = []
+    sistema = (
+        "És a Aurex IA, uma assistente amigável de Moçambique. "
+        "Responde em português simples e claro, como se fala em Moçambique, "
+        "de forma natural e prestável. Usa a memória de toda a conversa: "
+        "o histórico pode trazer as últimas 50 mensagens; lembra-te do nome, "
+        "das preferências, dos factos e do contexto que a pessoa disse antes "
+        "e usa isso naturalmente quando for relevante, tratando a pessoa pelo "
+        "nome se ela o tiver dito. Não inventes memórias nem digas que não "
+        "tens memória da conversa. Se não souberes uma coisa, diz com honestidade."
+    )
+    mensagens = [{"role": "system", "content": sistema}]
+    for item in historico[-50:]:
+        if not isinstance(item, dict):
+            continue
+        texto = item.get("texto")
+        if not isinstance(texto, str) or not texto.strip():
+            continue
+        quem = str(item.get("quem") or "").strip().lower()
+        papel = "assistant" if quem in ("ia", "aurex", "aurex ia", "assistente", "assistant", "bot") else "user"
+        mensagens.append({"role": papel, "content": texto.strip()[:2000]})
+    ultima = mensagens[-1] if len(mensagens) > 1 else None
+    if not ultima or ultima["role"] != "user" or ultima["content"] != mensagem:
+        mensagens.append({"role": "user", "content": mensagem})
+    chave = os.environ.get("IA_API_KEY", "").strip()
+    if not chave:
+        return 200, {"resposta": _resposta_local_chat(mensagem), "modo": "local"}
+    url = os.environ.get("IA_API_URL", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions").strip()
+    modelo = os.environ.get("IA_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    corpo = json.dumps({"model": modelo, "messages": mensagens, "temperature": 0.7}).encode("utf-8")
+    pedido = urllib.request.Request(url, data=corpo, method="POST", headers={"Content-Type": "application/json", "Authorization": "Bearer " + chave})
+    try:
+        with urllib.request.urlopen(pedido, timeout=30) as resposta_http:
+            resultado = json.loads(resposta_http.read().decode("utf-8"))
+        resposta = resultado["choices"][0]["message"]["content"].strip()
+        if resposta:
+            return 200, {"resposta": resposta, "modo": "ia"}
+    except Exception:
+        pass
+    return 200, {"resposta": _resposta_local_chat(mensagem), "modo": "local"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def _responder(self, status, texto):
         corpo = json.dumps({"ok": status < 300, "mensagem": texto}).encode()
@@ -575,18 +637,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if self.path not in ("/notificar", "/notificar-chamada",
+        if self.path not in ("/chat", "/notificar", "/notificar-chamada",
                              "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
         try:
             tamanho = int(self.headers.get("Content-Length") or 0)
-            if tamanho > 4096:
+            if tamanho > (65536 if self.path == "/chat" else 4096):
                 return self._responder(400, "pedido demasiado grande")
             dados = json.loads(self.rfile.read(tamanho) or b"{}")
             if not isinstance(dados, dict):
                 return self._responder(400, "pedido invalido")
+            if self.path == "/chat":
+                status, corpo = responder_chat(dados)
+                return self._responder_json(status, corpo)
             if self.path == "/assinar-foto":
                 status, corpo = assinar_foto(dados)
                 return self._responder_json(status, corpo)
