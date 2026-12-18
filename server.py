@@ -558,10 +558,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(corpo)
 
     def do_GET(self):
-        if self.path.split("?", 1)[0].rstrip("/") in ("/", "/health"):
+        if (self.path.split(chr(63), 1)[0].rstrip(chr(47)) or chr(47)) in (chr(47), chr(47)+chr(104)+chr(101)+chr(97)+chr(108)+chr(116)+chr(104)):
             self._responder(200, "ok")
         else:
             self._responder(404, "nao encontrado")
+
+    def do_HEAD(self):
+        if (self.path.split("?", 1)[0].rstrip("/") or "/") in ("/", "/health"):
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
