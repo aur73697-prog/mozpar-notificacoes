@@ -558,7 +558,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(corpo)
 
     def do_GET(self):
-        if (self.path.split(chr(63), 1)[0].rstrip(chr(47)) or chr(47)) in (chr(47), chr(47)+chr(104)+chr(101)+chr(97)+chr(108)+chr(116)+chr(104)):
+        if (self.path.split("?", 1)[0].rstrip("/") or "/") in ("/", "/health"):
             self._responder(200, "ok")
         else:
             self._responder(404, "nao encontrado")
