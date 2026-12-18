@@ -54,7 +54,7 @@ Endpoint POST /notificar-online
 Corpo JSON: {"remetenteUid": "...", "timestamp": 1234567890}
 Confirma em dados/REMETENTE que online=true e ultimoAcesso ha menos
 de 3 minutos; avisa os contactos com conversa reciproca nao removida
-(cooldown de 30 minutos por par). Push data-only de prioridade alta
+(sem cooldown; anti-duplicado so da mesma entrada). Push data-only de prioridade alta
 Android para o token de cada contacto (tipo "online", com nome/foto).
 Resposta {"ok": true, "enviados": N}; 409 se nao estiver online.
 
@@ -101,7 +101,7 @@ _ultimo_push_reacao = {}  # (destinatario, chaveAviso) -> timestamp ja enviado
 _ultimo_push_global = {}  # chaveMensagem -> timestamp ja enviado
 _ultimo_push_resposta_global = {}  # (destinatario, chaveAviso) -> timestamp
 _ultimo_push_gosto = {}  # (destinatario, remetente) -> timestamp ja enviado
-_ultimo_push_online = {}  # (destinatario, remetente) -> time.time() do envio
+_ultimo_push_online = {}  # (remetente, destinatario) -> ultimo timestamp enviado
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -414,8 +414,8 @@ def enviar_push_online(remetente, timestamp):
         if (not isinstance(reciproca, dict)
                 or reciproca.get("removida") is True):
             continue
-        chave = (destinatario, remetente)
-        if time.time() - _ultimo_push_online.get(chave, 0) < 1800:
+        chave = (remetente, destinatario)
+        if timestamp <= _ultimo_push_online.get(chave, 0):
             continue
         token = db.reference(f"dados/{destinatario}/fcmToken").get()
         if not isinstance(token, str) or not token.strip():
@@ -440,7 +440,7 @@ def enviar_push_online(remetente, timestamp):
             continue
         except Exception:
             continue
-        _ultimo_push_online[chave] = time.time()
+        _ultimo_push_online[chave] = timestamp
         enviados += 1
     if tentativas > 0 and enviados == 0:
         return 502, {"ok": False, "enviados": 0}
