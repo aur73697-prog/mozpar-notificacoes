@@ -26,6 +26,13 @@ Endpoint POST /assinar-foto {uid} -> assinatura Cloudinary (foto de perfil)
     nome, emoji, origem, texto, chaveAviso, timestamp}, prioridade
     alta Android.
 
+Endpoint POST /notificar-global
+Corpo JSON: {"remetenteUid": "...", "nome": "...", "texto": "...",
+             "timestamp": 1234567890, "chaveMensagem": "..."}
+Confirma em PapoGlobal/mensagens/CHAVE o remetente (ID) e o timestamp;
+nome/texto verdadeiros vem da base. Envia push data-only de prioridade
+alta Android para o topico FCM mozpar_global (tipo "global").
+
 Seguranca (sem API key na app, de proposito):
 - Nao ha segredo embutido na app: qualquer chave dentro do APK pode
   ser extraida. Em vez disso, o servidor so envia depois de confirmar
@@ -66,6 +73,7 @@ if _sa:
 _ultimo_push = {}  # (destinatario, remetente) -> timestamp ja enviado
 _ultimo_push_chamada = {}  # (destinatario, remetente) -> timestamp ja enviado
 _ultimo_push_reacao = {}  # (destinatario, chaveAviso) -> timestamp ja enviado
+_ultimo_push_global = {}  # chaveMensagem -> timestamp ja enviado
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -196,6 +204,46 @@ def enviar_push_reacao(remetente, destinatario, emoji, origem, texto,
     return 200, "push de reacao enviado"
 
 
+def enviar_push_global(remetente, chave_mensagem, timestamp):
+    """Devolve (status_http, mensagem)."""
+    if not _sa:
+        return 503, "servidor sem FIREBASE_SERVICE_ACCOUNT_JSON"
+    msg = db.reference(f"PapoGlobal/mensagens/{chave_mensagem}").get() or {}
+    if not isinstance(msg, dict) or not msg:
+        return 409, "mensagem nao encontrada"
+    if msg.get("ID") != remetente:
+        return 409, "remetente nao bate"
+    try:
+        ts = int(msg.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        return 409, "timestamp nao bate"
+    if ts != int(timestamp):
+        return 409, "timestamp nao bate"
+    if msg.get("tipo") in ("emoji", "saiu"):
+        return 409, "aviso do sistema"
+    if _ultimo_push_global.get(chave_mensagem, 0) >= int(timestamp):
+        return 200, "push global ja enviado para este timestamp"
+    nome = str(msg.get("nome") or "MozPar")
+    texto = str(msg.get("text") or "Nova mensagem")[:200]
+    mensagem = messaging.Message(
+        topic="mozpar_global",
+        data={
+            "tipo": "global",
+            "remetenteUid": remetente,
+            "nome": nome,
+            "texto": texto,
+            "timestamp": str(timestamp),
+        },
+        android=messaging.AndroidConfig(priority="high"),
+    )
+    try:
+        messaging.send(mensagem)
+    except Exception:
+        return 502, "falha ao enviar push global"
+    _ultimo_push_global[chave_mensagem] = int(timestamp)
+    return 200, "push global enviado"
+
+
 _pedidos = {}  # ip -> [timestamps dos pedidos recentes]
 _UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # Chave segura de caminho Firebase: sem / . $ # [ ] nem controlos.
@@ -274,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto"):
+                             "/notificar-reacao", "/assinar-foto", "/notificar-global"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -288,7 +336,22 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/assinar-foto":
                 status, corpo = assinar_foto(dados)
                 return self._responder_json(status, corpo)
-            if not (_UID.match(str(dados.get("remetenteUid", "")))
+            if self.path == "/notificar-global":
+            if not _UID.match(str(dados.get("remetenteUid", ""))):
+                return self._responder(400, "uid invalido")
+            chave_mensagem = dados.get("chaveMensagem")
+            if not isinstance(chave_mensagem, str) or not _UID.match(chave_mensagem):
+                return self._responder(400, "chaveMensagem invalida")
+            timestamp = dados.get("timestamp")
+            if isinstance(timestamp, bool) or not isinstance(timestamp, int) or 1 > timestamp:
+                return self._responder(400, "timestamp invalido")
+            try:
+                status, mensagem = enviar_push_global(
+                    str(dados["remetenteUid"]), chave_mensagem, timestamp)
+            except Exception:
+                return self._responder(500, "erro interno")
+            return self._responder(status, mensagem)
+        if not (_UID.match(str(dados.get("remetenteUid", "")))
                     and _UID.match(str(dados.get("destinatarioUid", "")))):
                 return self._responder(400, "uid invalido")
             if self.path == "/notificar-reacao":
