@@ -50,6 +50,14 @@ Confirma em notificacoes/DESTINATARIO/REMETENTE que tipo esta em
 Push data-only de prioridade alta Android para o token do destinatario
 (tipo "match" se match ou tipo="match", senao "gosto").
 
+Endpoint POST /notificar-online
+Corpo JSON: {"remetenteUid": "...", "timestamp": 1234567890}
+Confirma em dados/REMETENTE que online=true e ultimoAcesso ha menos
+de 3 minutos; avisa os contactos com conversa reciproca nao removida
+(cooldown de 30 minutos por par). Push data-only de prioridade alta
+Android para o token de cada contacto (tipo "online", com nome/foto).
+Resposta {"ok": true, "enviados": N}; 409 se nao estiver online.
+
 Seguranca (sem API key na app, de proposito):
 - Nao ha segredo embutido na app: qualquer chave dentro do APK pode
   ser extraida. Em vez disso, o servidor so envia depois de confirmar
@@ -93,6 +101,7 @@ _ultimo_push_reacao = {}  # (destinatario, chaveAviso) -> timestamp ja enviado
 _ultimo_push_global = {}  # chaveMensagem -> timestamp ja enviado
 _ultimo_push_resposta_global = {}  # (destinatario, chaveAviso) -> timestamp
 _ultimo_push_gosto = {}  # (destinatario, remetente) -> timestamp ja enviado
+_ultimo_push_online = {}  # (destinatario, remetente) -> time.time() do envio
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -365,6 +374,79 @@ def enviar_push_gosto(remetente, destinatario, timestamp, match):
     return 200, "push de gosto enviado"
 
 
+def enviar_push_online(remetente, timestamp):
+    """Devolve (status_http, corpo_json)."""
+    if not _sa:
+        return 503, {"ok": False, "enviados": 0,
+                     "mensagem": "servidor sem FIREBASE_SERVICE_ACCOUNT_JSON"}
+    nao_online = 409, {"ok": False, "enviados": 0,
+                       "mensagem": "nao esta online"}
+    perfil = db.reference(f"dados/{remetente}").get() or {}
+    if not isinstance(perfil, dict) or perfil.get("online") is not True:
+        return nao_online
+    ultimo_acesso = perfil.get("ultimoAcesso")
+    if isinstance(ultimo_acesso, bool):
+        return nao_online
+    try:
+        ultimo_acesso = float(ultimo_acesso)
+    except (TypeError, ValueError):
+        return nao_online
+    # ultimoAcesso pode vir em segundos ou milissegundos.
+    ultimo_segundos = (ultimo_acesso / 1000
+                       if ultimo_acesso > 10_000_000_000 else ultimo_acesso)
+    if ultimo_segundos <= 0 or time.time() - ultimo_segundos >= 180:
+        return nao_online
+    nome = str(perfil.get("nome") or "MozPar")
+    foto = str(perfil.get("avatar") or "")
+    conversas = db.reference(f"conversas/{remetente}").get() or {}
+    if not isinstance(conversas, dict):
+        conversas = {}
+    enviados = 0
+    tentativas = 0
+    for destinatario, conversa in conversas.items():
+        if (destinatario == remetente
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", destinatario)):
+            continue
+        if not isinstance(conversa, dict) or conversa.get("removida") is True:
+            continue
+        reciproca = db.reference(
+            f"conversas/{destinatario}/{remetente}").get()
+        if (not isinstance(reciproca, dict)
+                or reciproca.get("removida") is True):
+            continue
+        chave = (destinatario, remetente)
+        if time.time() - _ultimo_push_online.get(chave, 0) < 1800:
+            continue
+        token = db.reference(f"dados/{destinatario}/fcmToken").get()
+        if not isinstance(token, str) or not token.strip():
+            continue
+        mensagem = messaging.Message(
+            token=token,
+            data={
+                "tipo": "online",
+                "remetenteUid": remetente,
+                "destinatarioUid": destinatario,
+                "nome": nome,
+                "foto": foto,
+                "timestamp": str(timestamp),
+            },
+            android=messaging.AndroidConfig(priority="high"),
+        )
+        tentativas += 1
+        try:
+            messaging.send(mensagem)
+        except messaging.UnregisteredError:
+            db.reference(f"dados/{destinatario}/fcmToken").delete()
+            continue
+        except Exception:
+            continue
+        _ultimo_push_online[chave] = time.time()
+        enviados += 1
+    if tentativas > 0 and enviados == 0:
+        return 502, {"ok": False, "enviados": 0}
+    return 200, {"ok": True, "enviados": enviados}
+
+
 _pedidos = {}  # ip -> [timestamps dos pedidos recentes]
 _UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # Chave segura de caminho Firebase: sem / . $ # [ ] nem controlos.
@@ -443,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto"):
+                             "/notificar-reacao", "/assinar-foto", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -472,6 +554,21 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     return self._responder(500, "erro interno")
                 return self._responder(status, mensagem)
+            if self.path == "/notificar-online":
+                remetente = dados.get("remetenteUid")
+                if (not isinstance(remetente, str)
+                        or not _UID.fullmatch(remetente)):
+                    return self._responder(400, "uid invalido")
+                timestamp = dados.get("timestamp")
+                if (isinstance(timestamp, bool)
+                        or not isinstance(timestamp, int)
+                        or timestamp <= 0):
+                    return self._responder(400, "timestamp invalido")
+                try:
+                    status, corpo = enviar_push_online(remetente, timestamp)
+                except Exception:
+                    return self._responder(500, "erro interno")
+                return self._responder_json(status, corpo)
             if not (_UID.match(str(dados.get("remetenteUid", "")))
                     and _UID.match(str(dados.get("destinatarioUid", "")))):
                 return self._responder(400, "uid invalido")
