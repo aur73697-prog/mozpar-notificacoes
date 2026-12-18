@@ -2,8 +2,16 @@
 """MozPar — remetente FCM via servidor Render (opcao B, sem cartao).
 
 Endpoint POST /notificar, chamado pela app de quem envia a mensagem:
-  Body JSON: {"remetenteUid": "...", "destinatarioUid": "...",
-              "texto": "...", "timestamp": 1234567890}
+    Body JSON: {"remetenteUid": "...", "destinatarioUid": "...",
+                "texto": "...", "timestamp": 1234567890}
+
+Endpoint POST /notificar-chamada, chamado pela app de quem liga:
+    Body JSON: {"remetenteUid": "...", "destinatarioUid": "...",
+                "timestamp": 1234567890, "chatID": "..."}
+    So envia depois de confirmar em chamadas/<destinatario> que
+    de=<remetente>, estado="a_chamar", ts=<timestamp> e idade <= 90s.
+    Push FCM data-only {tipo: chamada, remetenteUid, nome, chatID,
+    timestamp}, prioridade alta Android e ttl de 75s.
 
 Seguranca (sem API key na app, de proposito):
 - Nao ha segredo embutido na app: qualquer chave dentro do APK pode
@@ -26,6 +34,7 @@ import json
 import os
 import re
 import time
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import firebase_admin
@@ -41,6 +50,7 @@ if _sa:
         {"databaseURL": DATABASE_URL})
 
 _ultimo_push = {}  # (destinatario, remetente) -> timestamp ja enviado
+_ultimo_push_chamada = {}  # (destinatario, remetente) -> timestamp ja enviado
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -82,6 +92,48 @@ def enviar_push(remetente, destinatario, texto, timestamp):
     return 200, "push enviado"
 
 
+def enviar_push_chamada(remetente, destinatario, chat_id, timestamp):
+    """Devolve (status_http, mensagem)."""
+    if not _sa:
+        return 503, "servidor sem FIREBASE_SERVICE_ACCOUNT_JSON"
+    chamada = db.reference(f"chamadas/{destinatario}").get() or {}
+    if not isinstance(chamada, dict):
+        return 409, "chamada nao corresponde"
+    try:
+        ts = int(chamada.get("ts") or 0)
+    except (TypeError, ValueError):
+        return 409, "chamada nao corresponde"
+    if (chamada.get("de") != remetente
+            or chamada.get("estado") != "a_chamar"
+            or ts != int(timestamp)):
+        return 409, "chamada nao corresponde"
+    # ts pode vir em segundos ou milissegundos; normaliza para segundos.
+    ts_segundos = ts / 1000 if ts > 10_000_000_000 else ts
+    if time.time() - ts_segundos > 90:
+        return 409, "chamada expirada"
+    chave = (destinatario, remetente)
+    if _ultimo_push_chamada.get(chave, 0) >= int(timestamp):
+        return 200, "push de chamada ja enviado para este timestamp"
+    token = db.reference(f"dados/{destinatario}/fcmToken").get()
+    if not token:
+        return 404, "destinatario ainda sem token FCM"
+    nome = db.reference(f"dados/{remetente}/nome").get() or "MozPar"
+    mensagem = messaging.Message(
+        token=token,
+        data={"tipo": "chamada", "remetenteUid": remetente,
+              "nome": str(nome), "chatID": str(chat_id),
+              "timestamp": str(timestamp)},
+        android=messaging.AndroidConfig(
+            priority="high", ttl=timedelta(seconds=75)))
+    try:
+        messaging.send(mensagem)
+    except messaging.UnregisteredError:
+        db.reference(f"dados/{destinatario}/fcmToken").delete()
+        return 404, "token invalido removido"
+    _ultimo_push_chamada[chave] = int(timestamp)
+    return 200, "push de chamada enviado"
+
+
 _pedidos = {}  # ip -> [timestamps dos pedidos recentes]
 _UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
@@ -110,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
             self._responder(404, "nao encontrado")
 
     def do_POST(self):
-        if self.path != "/notificar":
+        if self.path not in ("/notificar", "/notificar-chamada"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -122,6 +174,18 @@ class Handler(BaseHTTPRequestHandler):
             if not (_UID.match(str(dados.get("remetenteUid", "")))
                     and _UID.match(str(dados.get("destinatarioUid", "")))):
                 return self._responder(400, "uid invalido")
+            if self.path == "/notificar-chamada":
+                chat_id = dados.get("chatID")
+                if (not isinstance(chat_id, str) or not chat_id.strip()
+                        or len(chat_id) > 256):
+                    return self._responder(400, "chatID invalido")
+                status, texto = enviar_push_chamada(
+                    str(dados["remetenteUid"]),
+                    str(dados["destinatarioUid"]),
+                    chat_id,
+                    int(dados["timestamp"]),
+                )
+                return self._responder(status, texto)
             status, texto = enviar_push(
                 str(dados["remetenteUid"]),
                 str(dados["destinatarioUid"]),
