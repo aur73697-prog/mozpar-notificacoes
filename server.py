@@ -1022,7 +1022,7 @@ def _resumir_com_gemini(pedido, resultados, chave, modelo):
             "recebidos. Não inventes factos, datas nem placares de "
             "futebol; se os resultados não confirmarem o que foi "
             "pedido, diz isso com honestidade. Resume o essencial e "
-            "menciona as datas dos resultados quando forem relevantes.")},
+            "menciona as datas quando forem relevantes. Se perguntarem quem é Aurélio Lázaro Miumbo ou a Aurex-2006 e os resultados não trouxerem nada sobre ele, diz que não encontraste páginas públicas e que ele é o criador da Aurex IA e dono da empresa Aurex-2006.")},
         {"role": "user", "content": (
             "Pedido: " + pedido + chr(10) + chr(10)
             + "Resultados da pesquisa:" + chr(10)
