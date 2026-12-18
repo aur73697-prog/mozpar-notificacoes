@@ -14,6 +14,7 @@ Endpoint POST /notificar-chamada, chamado pela app de quem liga:
     timestamp}, prioridade alta Android e ttl de 75s.
 
 Endpoint POST /assinar-foto {uid} -> assinatura Cloudinary (foto de perfil)
+Endpoint POST /assinar-audio {uid} -> assinatura Cloudinary (audio)
   Endpoint POST /notificar-reacao, chamado pela app de quem reage:
     Body JSON: {"remetenteUid": "...", "destinatarioUid": "...",
                 "emoji": "...", "origem": "privado"|"global",
@@ -500,6 +501,43 @@ def assinar_foto(dados):
     }
 
 
+# POST /assinar-audio: assina o upload Cloudinary do audio (preset mozpar_audio).
+# Mesmo padrao de /assinar-foto; segredos so nas variaveis de ambiente do Render.
+def assinar_audio(dados):
+    uid = str(dados.get("uid", "")).strip()
+    if not uid or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid):
+        return 400, {"erro": "uid invalido"}
+    cloud_name = os.environ.get("CLOUDINARY_CLOUD_NAME", "dcktju9fi")
+    api_key = os.environ.get("CLOUDINARY_API_KEY", "")
+    api_secret = os.environ.get("CLOUDINARY_API_SECRET", "")
+    if not api_key or not api_secret:
+        return 500, {"erro": "Cloudinary nao configurado no servidor"}
+    timestamp = int(time.time())
+    public_id = "mozpar/audio/" + uid + "/" + str(timestamp)
+    parametros = {
+        "invalidate": "true",
+        "overwrite": "false",
+        "public_id": public_id,
+        "timestamp": str(timestamp),
+        "upload_preset": "mozpar_audio",
+    }
+    texto = "&".join(
+        "{}={}".format(chave, parametros[chave])
+        for chave in sorted(parametros)
+    )
+    signature = hashlib.sha1((texto + api_secret).encode("utf-8")).hexdigest()
+    return 200, {
+        "cloud_name": cloud_name,
+        "api_key": api_key,
+        "timestamp": timestamp,
+        "signature": signature,
+        "public_id": public_id,
+        "upload_preset": "mozpar_audio",
+        "overwrite": False,
+        "invalidate": True,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def _responder(self, status, texto):
         corpo = json.dumps({"ok": status < 300, "mensagem": texto}).encode()
@@ -525,7 +563,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -538,6 +576,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._responder(400, "pedido invalido")
             if self.path == "/assinar-foto":
                 status, corpo = assinar_foto(dados)
+                return self._responder_json(status, corpo)
+            if self.path == "/assinar-audio":
+                status, corpo = assinar_audio(dados)
                 return self._responder_json(status, corpo)
             if self.path == "/notificar-global":
                 if not _UID.match(str(dados.get("remetenteUid", ""))):
