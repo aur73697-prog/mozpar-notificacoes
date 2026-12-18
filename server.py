@@ -42,6 +42,14 @@ verdadeiro vem do aviso. Push data-only de prioridade alta Android para
 o token do destinatario (tipo "resposta_global"). O push global inclui
 tambem respUid da mensagem.
 
+Endpoint POST /notificar-gosto
+Corpo JSON: {"remetenteUid": "...", "destinatarioUid": "...",
+             "timestamp": 1234567890, "match": false}
+Confirma em notificacoes/DESTINATARIO/REMETENTE que tipo esta em
+(gosto, match, like), de=remetente e timestamp corresponde (s ou ms).
+Push data-only de prioridade alta Android para o token do destinatario
+(tipo "match" se match ou tipo="match", senao "gosto").
+
 Seguranca (sem API key na app, de proposito):
 - Nao ha segredo embutido na app: qualquer chave dentro do APK pode
   ser extraida. Em vez disso, o servidor so envia depois de confirmar
@@ -84,6 +92,7 @@ _ultimo_push_chamada = {}  # (destinatario, remetente) -> timestamp ja enviado
 _ultimo_push_reacao = {}  # (destinatario, chaveAviso) -> timestamp ja enviado
 _ultimo_push_global = {}  # chaveMensagem -> timestamp ja enviado
 _ultimo_push_resposta_global = {}  # (destinatario, chaveAviso) -> timestamp
+_ultimo_push_gosto = {}  # (destinatario, remetente) -> timestamp ja enviado
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -307,6 +316,55 @@ def enviar_push_resposta_global(remetente, destinatario, chave_aviso, timestamp)
     return 200, "push de resposta global enviado"
 
 
+def enviar_push_gosto(remetente, destinatario, timestamp, match):
+    """Devolve (status_http, mensagem)."""
+    if not _sa:
+        return 503, "servidor sem FIREBASE_SERVICE_ACCOUNT_JSON"
+    aviso = db.reference(
+        f"notificacoes/{destinatario}/{remetente}").get() or {}
+    if not isinstance(aviso, dict) or not aviso:
+        return 409, "aviso nao encontrado"
+    if aviso.get("tipo") not in ("gosto", "match", "like"):
+        return 409, "tipo nao bate"
+    if aviso.get("de") != remetente:
+        return 409, "remetente nao bate"
+    try:
+        ts = int(aviso.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        return 409, "timestamp nao bate"
+    if not (ts == int(timestamp) or ts == int(timestamp) * 1000
+            or ts * 1000 == int(timestamp)):
+        return 409, "timestamp nao bate"
+    chave = (destinatario, remetente)
+    if _ultimo_push_gosto.get(chave) == int(timestamp):
+        return 200, "push de gosto ja enviado para este timestamp"
+    token = db.reference(f"dados/{destinatario}/fcmToken").get()
+    if not isinstance(token, str) or not token.strip():
+        return 404, "destinatario ainda sem token FCM"
+    nome = db.reference(f"dados/{remetente}/nome").get() or "Alguem"
+    tipo = "match" if (match or aviso.get("tipo") == "match") else "gosto"
+    mensagem = messaging.Message(
+        token=token,
+        data={
+            "tipo": tipo,
+            "remetenteUid": remetente,
+            "destinatarioUid": destinatario,
+            "nome": str(nome),
+            "timestamp": str(timestamp),
+        },
+        android=messaging.AndroidConfig(priority="high"),
+    )
+    try:
+        messaging.send(mensagem)
+    except messaging.UnregisteredError:
+        db.reference(f"dados/{destinatario}/fcmToken").delete()
+        return 404, "token invalido removido"
+    except Exception:
+        return 502, "falha ao enviar push de gosto"
+    _ultimo_push_gosto[chave] = int(timestamp)
+    return 200, "push de gosto enviado"
+
+
 _pedidos = {}  # ip -> [timestamps dos pedidos recentes]
 _UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # Chave segura de caminho Firebase: sem / . $ # [ ] nem controlos.
@@ -385,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/notificar-global", "/notificar-resposta-global"):
+                             "/notificar-reacao", "/assinar-foto", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -431,6 +489,19 @@ class Handler(BaseHTTPRequestHandler):
                     status, mensagem = enviar_push_resposta_global(
                         str(dados["remetenteUid"]), str(dados["destinatarioUid"]),
                         chave_aviso, timestamp)
+                except Exception:
+                    return self._responder(500, "erro interno")
+                return self._responder(status, mensagem)
+            if self.path == "/notificar-gosto":
+                if dados["remetenteUid"] == dados["destinatarioUid"]:
+                    return self._responder(400, "remetente igual ao destinatario")
+                timestamp = dados.get("timestamp")
+                if isinstance(timestamp, bool) or not isinstance(timestamp, int) or 1 > timestamp:
+                    return self._responder(400, "timestamp invalido")
+                try:
+                    status, mensagem = enviar_push_gosto(
+                        str(dados["remetenteUid"]), str(dados["destinatarioUid"]),
+                        timestamp, bool(dados.get("match")))
                 except Exception:
                     return self._responder(500, "erro interno")
                 return self._responder(status, mensagem)
