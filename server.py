@@ -467,12 +467,13 @@ def _dentro_do_limite(ip):
 # NOTA: a rota confia no uid enviado; passo seguinte e a app enviar token
 # Firebase Auth e o servidor confirmar o uid antes de assinar.
 def assinar_foto(dados):
-    uid = str(dados.get("uid", "")).strip()
+    uid_bruto = dados.get("uid") if isinstance(dados, dict) else None
+    uid = uid_bruto.strip() if isinstance(uid_bruto, str) else ""
     if not uid or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid):
         return 400, {"erro": "uid invalido"}
-    cloud_name = os.environ.get("CLOUDINARY_CLOUD_NAME", "dcktju9fi")
-    api_key = os.environ.get("CLOUDINARY_API_KEY", "")
-    api_secret = os.environ.get("CLOUDINARY_API_SECRET", "")
+    cloud_name = os.environ.get("CLOUDINARY_CLOUD_NAME", "dcktju9fi").strip()
+    api_key = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    api_secret = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
     if not api_key or not api_secret:
         return 500, {"erro": "Cloudinary nao configurado no servidor"}
     timestamp = int(time.time())
@@ -504,12 +505,13 @@ def assinar_foto(dados):
 # POST /assinar-audio: assina o upload Cloudinary do audio (preset mozpar_audio).
 # Mesmo padrao de /assinar-foto; segredos so nas variaveis de ambiente do Render.
 def assinar_audio(dados):
-    uid = str(dados.get("uid", "")).strip()
+    uid_bruto = dados.get("uid") if isinstance(dados, dict) else None
+    uid = uid_bruto.strip() if isinstance(uid_bruto, str) else ""
     if not uid or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid):
         return 400, {"erro": "uid invalido"}
-    cloud_name = os.environ.get("CLOUDINARY_CLOUD_NAME", "dcktju9fi")
-    api_key = os.environ.get("CLOUDINARY_API_KEY", "")
-    api_secret = os.environ.get("CLOUDINARY_API_SECRET", "")
+    cloud_name = os.environ.get("CLOUDINARY_CLOUD_NAME", "dcktju9fi").strip()
+    api_key = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    api_secret = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
     if not api_key or not api_secret:
         return 500, {"erro": "Cloudinary nao configurado no servidor"}
     timestamp = int(time.time())
@@ -556,12 +558,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(corpo)
 
     def do_GET(self):
-        if self.path == "/health":
+        if self.path.split("?", 1)[0].rstrip("/") in ("/", "/health"):
             self._responder(200, "ok")
         else:
             self._responder(404, "nao encontrado")
 
     def do_POST(self):
+        self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/notificar", "/notificar-chamada",
                              "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online"):
             return self._responder(404, "nao encontrado")
@@ -700,12 +703,15 @@ class Handler(BaseHTTPRequestHandler):
                 dados.get("texto"),
                 int(dados["timestamp"]),
             )
-        except Exception as erro:  # corpo invalido ou erro Firebase
-            return self._responder(400, f"pedido invalido: {erro}")
+        except Exception as erro:  # corpo invalido ou erro interno
+            print(f"erro em {self.path}: {type(erro).__name__}", flush=True)
+            if self.path in ("/assinar-audio", "/assinar-foto"):
+                return self._responder_json(500, {"erro": "falha ao assinar"})
+            return self._responder(400, "pedido invalido")
         self._responder(status, texto)
 
     def log_message(self, *args):
-        pass
+        print(args[0] % args[1:] if len(args) > 1 else args[0], flush=True)
 
 
 if __name__ == "__main__":

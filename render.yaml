@@ -5,6 +5,7 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python3 server.py
+    healthCheckPath: /health
     envVars:
       - key: API_KEY
         generateValue: true
