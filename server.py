@@ -13,7 +13,8 @@ Endpoint POST /notificar-chamada, chamado pela app de quem liga:
     Push FCM data-only {tipo: chamada, remetenteUid, nome, chatID,
     timestamp}, prioridade alta Android e ttl de 75s.
 
-Endpoint POST /notificar-reacao, chamado pela app de quem reage:
+Endpoint POST /assinar-foto {uid} -> assinatura Cloudinary (foto de perfil)
+  Endpoint POST /notificar-reacao, chamado pela app de quem reage:
     Body JSON: {"remetenteUid": "...", "destinatarioUid": "...",
                 "emoji": "...", "origem": "privado"|"global",
                 "texto": "...", "chaveAviso": "...",
@@ -42,6 +43,7 @@ Seguranca (sem API key na app, de proposito):
 Limite honesto do Render gratis: o servico dorme sem uso; o primeiro
 pedido pode demorar ~1 minuto a acordar, e o push atrasa esse tempo.
 """
+import hashlib
 import json
 import os
 import re
@@ -208,9 +210,56 @@ def _dentro_do_limite(ip):
     return len(recentes) <= 30
 
 
+# POST /assinar-foto: assina o upload Cloudinary da foto de perfil.
+# Segredos so nas variaveis de ambiente do Render (nunca no codigo/app).
+# NOTA: a rota confia no uid enviado; passo seguinte e a app enviar token
+# Firebase Auth e o servidor confirmar o uid antes de assinar.
+def assinar_foto(dados):
+    uid = str(dados.get("uid", "")).strip()
+    if not uid or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid):
+        return 400, {"erro": "uid invalido"}
+    cloud_name = os.environ.get("CLOUDINARY_CLOUD_NAME", "dcktju9fi")
+    api_key = os.environ.get("CLOUDINARY_API_KEY", "")
+    api_secret = os.environ.get("CLOUDINARY_API_SECRET", "")
+    if not api_key or not api_secret:
+        return 500, {"erro": "Cloudinary nao configurado no servidor"}
+    timestamp = int(time.time())
+    public_id = "mozpar/perfil/" + uid
+    parametros = {
+        "invalidate": "true",
+        "overwrite": "true",
+        "public_id": public_id,
+        "timestamp": str(timestamp),
+        "upload_preset": "mozpar_perfil",
+    }
+    texto = "&".join(
+        "{}={}".format(chave, parametros[chave])
+        for chave in sorted(parametros)
+    )
+    signature = hashlib.sha1((texto + api_secret).encode("utf-8")).hexdigest()
+    return 200, {
+        "cloud_name": cloud_name,
+        "api_key": api_key,
+        "timestamp": timestamp,
+        "signature": signature,
+        "public_id": public_id,
+        "upload_preset": "mozpar_perfil",
+        "overwrite": True,
+        "invalidate": True,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def _responder(self, status, texto):
         corpo = json.dumps({"ok": status < 300, "mensagem": texto}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def _responder_json(self, status, dados):
+        corpo = json.dumps(dados).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(corpo)))
@@ -225,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/notificar", "/notificar-chamada",
-                             "/notificar-reacao"):
+                             "/notificar-reacao", "/assinar-foto"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -236,6 +285,9 @@ class Handler(BaseHTTPRequestHandler):
             dados = json.loads(self.rfile.read(tamanho) or b"{}")
             if not isinstance(dados, dict):
                 return self._responder(400, "pedido invalido")
+            if self.path == "/assinar-foto":
+                status, corpo = assinar_foto(dados)
+                return self._responder_json(status, corpo)
             if not (_UID.match(str(dados.get("remetenteUid", "")))
                     and _UID.match(str(dados.get("destinatarioUid", "")))):
                 return self._responder(400, "uid invalido")
