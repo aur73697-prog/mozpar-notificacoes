@@ -643,19 +643,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/chat", "/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/pesquisar"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
         try:
             tamanho = int(self.headers.get("Content-Length") or 0)
-            if tamanho > (65536 if self.path == "/chat" else 4096):
+            if tamanho > (65536 if self.path in ("/chat", "/pesquisar") else 4096):
                 return self._responder(400, "pedido demasiado grande")
             dados = json.loads(self.rfile.read(tamanho) or b"{}")
             if not isinstance(dados, dict):
                 return self._responder(400, "pedido invalido")
-            if self.path == "/chat":
-                status, corpo = responder_chat(dados)
+            if self.path in ("/chat", "/pesquisar"):
+                status, corpo = responder_pesquisa(dados) if self.path == "/pesquisar" else responder_chat(dados)
                 return self._responder_json(status, corpo)
             if self.path == "/assinar-foto":
                 status, corpo = assinar_foto(dados)
@@ -785,13 +785,315 @@ class Handler(BaseHTTPRequestHandler):
             )
         except Exception as erro:  # corpo invalido ou erro interno
             print(f"erro em {self.path}: {type(erro).__name__}", flush=True)
-            if self.path in ("/assinar-audio", "/assinar-foto"):
-                return self._responder_json(500, {"erro": "falha ao assinar"})
+            if self.path in ("/assinar-audio", "/assinar-foto", "/pesquisar"):
+                return self._responder_json(500, {"resposta": "Nao consegui pesquisar agora. Tenta outra vez.", "fontes": []} if self.path == "/pesquisar" else {"erro": "falha ao assinar"})
             return self._responder(400, "pedido invalido")
         self._responder(status, texto)
 
     def log_message(self, *args):
         print(args[0] % args[1:] if len(args) > 1 else args[0], flush=True)
+
+
+if False:  # arranque real no fim do ficheiro, apos a rota /pesquisar
+    porta = int(os.environ.get("PORT", "10000"))
+    ThreadingHTTPServer(("0.0.0.0", porta), Handler).serve_forever()
+
+
+# ---------------------------------------------------------------------------
+# POST /pesquisar {pedido} -> {resposta, fontes, modo}
+# Aurex IA a pesquisar na internet:
+# 1) Tenta Gemini com grounding (Google Search) na mesma chave IA_API_KEY
+#    do /chat; as fontes vem do groundingMetadata da resposta.
+# 2) Se o grounding nao estiver disponivel na chave gratis (erro, quota ou
+#    resposta sem fontes), faz busca web simples sem chave
+#    (DuckDuckGo/Bing/Google News RSS/Wikipedia) e resume com o Gemini.
+# 3) Sem Gemini, devolve resumo extrativo dos resultados encontrados.
+# Sem segredos no codigo: a chave vive so na variavel IA_API_KEY do Render.
+# Este bloco fica apos a classe Handler e o arranque real do servidor esta
+# no fim do bloco, por isso as funcoes existem antes de comecar a servir e
+# as rotas MozPar e /chat ficam intactas.
+import base64
+import html as _html
+import urllib.parse
+from datetime import datetime, timezone
+
+
+def _data_mocambique():
+    return (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%d/%m/%Y")
+
+
+def _texto_limpo(fragmento):
+    texto = re.sub(r"<[^>]+>", " ", fragmento or "")
+    return " ".join(_html.unescape(texto).split())
+
+
+def _pedir_url(url, timeout=7):
+    pedido_http = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; AurexIA/1.0)",
+        "Accept-Language": "pt-PT,pt;q=0.9,en;q=0.5"})
+    with urllib.request.urlopen(pedido_http, timeout=timeout) as resposta_http:
+        return resposta_http.read(600000).decode("utf-8", "replace")
+
+
+def _gemini_grounding(pedido, chave, modelo):
+    # Devolve (resposta, fontes); (None, []) se o grounding falhar.
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           + urllib.parse.quote(modelo, safe="") + ":generateContent")
+    prompt = (
+        "És a Aurex IA, assistente de Moçambique. Hoje é " + _data_mocambique()
+        + " em Moçambique. Pesquisa na internet e responde em português "
+        "simples e claro ao pedido seguinte, só com factos atuais "
+        "encontrados na pesquisa. Se for sobre resultados de futebol de "
+        "hoje, indica os jogos, os resultados e as datas encontrados; se "
+        "não houver resultados confirmados, diz isso com honestidade e "
+        "não inventes placares. Se perguntarem quem é Aurélio Lázaro "
+        "Miumbo ou a Aurex-2006, responde com o que encontrares; se a "
+        "internet não trouxer nada, diz que ele é o criador da Aurex IA "
+        "e dono da empresa Aurex-2006. Pedido: " + pedido)
+    corpo = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "tools": [{"google_search": {}}],
+        "generationConfig": {"temperature": 0.3},
+    }).encode("utf-8")
+    requisicao = urllib.request.Request(url, data=corpo, method="POST", headers={
+        "Content-Type": "application/json", "x-goog-api-key": chave})
+    try:
+        with urllib.request.urlopen(requisicao, timeout=30) as resposta_http:
+            resultado = json.loads(resposta_http.read().decode("utf-8"))
+        candidato = (resultado.get("candidates") or [{}])[0]
+        partes = (candidato.get("content") or {}).get("parts") or []
+        resposta = "".join(parte.get("text", "") for parte in partes
+                           if isinstance(parte, dict)).strip()
+        fontes = []
+        meta = candidato.get("groundingMetadata") or {}
+        for trecho in meta.get("groundingChunks") or []:
+            web = (trecho or {}).get("web") or {}
+            uri = web.get("uri")
+            if (isinstance(uri, str) and uri.startswith("http")
+                    and uri not in fontes):
+                fontes.append(uri)
+        return (resposta or None), fontes[:8]
+    except Exception:
+        return None, []
+
+
+
+def _ancoras(pagina, classe):
+    encontradas = []
+    for atributos, conteudo in re.findall(
+            r'<a([^>]*)>(.*?)</a>', pagina, re.S):
+        if classe not in atributos:
+            continue
+        href = re.search(r'href="([^"]+)"', atributos)
+        if href:
+            encontradas.append((_html.unescape(href.group(1)),
+                                _texto_limpo(conteudo)))
+    return encontradas
+
+
+def _busca_duckduckgo(pedido):
+    url = ("https://html.duckduckgo.com/html/?q="
+           + urllib.parse.quote_plus(pedido))
+    pagina = _pedir_url(url)
+    trechos = [texto for _href, texto in _ancoras(pagina, "result__snippet")]
+    resultados = []
+    for indice, (href, titulo) in enumerate(
+            _ancoras(pagina, "result__a")[:4]):
+        if "uddg=" in href:
+            parametros = urllib.parse.parse_qs(
+                urllib.parse.urlparse(href).query)
+            href = (parametros.get("uddg") or [href])[0]
+        if href.startswith("//"):
+            href = "https:" + href
+        if titulo and href.startswith("http"):
+            resultados.append({
+                "titulo": titulo, "url": href,
+                "trecho": trechos[indice] if indice < len(trechos) else "",
+                "data": ""})
+    return resultados
+
+
+def _busca_bing(pedido):
+    url = ("https://www.bing.com/search?setlang=pt&q="
+           + urllib.parse.quote_plus(pedido))
+    pagina = _pedir_url(url)
+    resultados = []
+    for bloco in re.findall(r'<li class="b_algo".*?</li>', pagina, re.S)[:4]:
+        ligacao = re.search(
+            r'<h2[^>]*>.*?<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', bloco, re.S)
+        if not ligacao:
+            continue
+        href = _html.unescape(ligacao.group(1))
+        titulo = _texto_limpo(ligacao.group(2))
+        if "bing.com/ck/" in href:
+            parametros = urllib.parse.parse_qs(
+                urllib.parse.urlparse(href).query)
+            codificado = (parametros.get("u") or [""])[0]
+            if codificado.startswith("a1"):
+                bruto = codificado[2:]
+                bruto += "=" * (-len(bruto) % 4)
+                try:
+                    href = base64.urlsafe_b64decode(bruto).decode(
+                        "utf-8", "replace")
+                except Exception:
+                    pass
+        paragrafo = re.search(r"<p[^>]*>(.*?)</p>", bloco, re.S)
+        if titulo and href.startswith("http"):
+            resultados.append({
+                "titulo": titulo, "url": href,
+                "trecho": _texto_limpo(paragrafo.group(1)) if paragrafo else "",
+                "data": ""})
+    return resultados
+
+
+def _busca_noticias(pedido):
+    url = ("https://news.google.com/rss/search?q="
+           + urllib.parse.quote_plus(pedido)
+           + "&hl=pt-PT&gl=MZ&ceid=MZ:pt-150")
+    pagina = _pedir_url(url)
+    resultados = []
+    for item in re.findall(r"<item>(.*?)</item>", pagina, re.S)[:4]:
+        def campo(nome):
+            achado = re.search(
+                "<" + nome + r">(.*?)</" + nome + ">", item, re.S)
+            return _texto_limpo(achado.group(1)) if achado else ""
+        titulo, ligacao = campo("title"), campo("link")
+        if titulo and ligacao.startswith("http"):
+            resultados.append({
+                "titulo": titulo, "url": ligacao,
+                "trecho": campo("description")[:300],
+                "data": campo("pubDate")})
+    return resultados
+
+
+def _busca_wikipedia(pedido):
+    url = ("https://pt.wikipedia.org/w/api.php?action=query&list=search"
+           "&format=json&srlimit=3&srsearch="
+           + urllib.parse.quote_plus(pedido))
+    dados = json.loads(_pedir_url(url))
+    resultados = []
+    for item in (dados.get("query") or {}).get("search") or []:
+        titulo = str(item.get("title") or "").strip()
+        if titulo:
+            resultados.append({
+                "titulo": titulo,
+                "url": "https://pt.wikipedia.org/wiki/"
+                       + urllib.parse.quote(titulo.replace(" ", "_")),
+                "trecho": _texto_limpo(item.get("snippet") or ""),
+                "data": ""})
+    return resultados
+
+
+def _busca_web(pedido):
+    resultados, vistos = [], set()
+    for funcao in (_busca_duckduckgo, _busca_bing,
+                   _busca_noticias, _busca_wikipedia):
+        if len(resultados) >= 8:
+            break
+        try:
+            novos = funcao(pedido)
+        except Exception:
+            novos = []
+        for item in novos:
+            chave_url = item["url"].rstrip("/").lower()
+            if chave_url not in vistos:
+                vistos.add(chave_url)
+                resultados.append(item)
+    return resultados[:8]
+
+
+
+def _resumir_com_gemini(pedido, resultados, chave, modelo):
+    url = os.environ.get(
+        "IA_API_URL",
+        "https://generativelanguage.googleapis.com/v1beta/openai/"
+        "chat/completions").strip()
+    linhas = []
+    for indice, item in enumerate(resultados, 1):
+        linhas.append(
+            "[" + str(indice) + "] " + item["titulo"]
+            + (" (" + item["data"] + ")" if item["data"] else "")
+            + chr(10) + item["trecho"] + chr(10) + "Fonte: " + item["url"])
+    mensagens = [
+        {"role": "system", "content": (
+            "És a Aurex IA, assistente de Moçambique. Hoje é "
+            + _data_mocambique() + " em Moçambique. Responde em português "
+            "simples e claro, só com base nos resultados de pesquisa "
+            "recebidos. Não inventes factos, datas nem placares de "
+            "futebol; se os resultados não confirmarem o que foi "
+            "pedido, diz isso com honestidade. Resume o essencial e "
+            "menciona as datas dos resultados quando forem relevantes.")},
+        {"role": "user", "content": (
+            "Pedido: " + pedido + chr(10) + chr(10)
+            + "Resultados da pesquisa:" + chr(10)
+            + (chr(10) + chr(10)).join(linhas))},
+    ]
+    corpo = json.dumps({"model": modelo, "messages": mensagens,
+                        "temperature": 0.3}).encode("utf-8")
+    requisicao = urllib.request.Request(
+        url, data=corpo, method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + chave})
+    try:
+        with urllib.request.urlopen(requisicao, timeout=30) as resposta_http:
+            resultado = json.loads(resposta_http.read().decode("utf-8"))
+        resumo = resultado["choices"][0]["message"]["content"].strip()
+        return resumo or None
+    except Exception:
+        return None
+
+
+def responder_pesquisa(dados):
+    pedido_bruto = (dados.get("pedido") or dados.get("mensagem")
+                    or dados.get("query") or "")
+    if not isinstance(pedido_bruto, str) or not pedido_bruto.strip():
+        return 400, {"resposta": "Escreve o que queres que eu pesquise.",
+                     "fontes": []}
+    pedido = pedido_bruto.strip()[:500]
+    chave = os.environ.get("IA_API_KEY", "").strip()
+    modelo = (os.environ.get("IA_MODEL", "gemini-3.5-flash-lite").strip()
+              or "gemini-3.5-flash-lite")
+    resposta_grounding = None
+    if chave:
+        resposta_grounding, fontes = _gemini_grounding(pedido, chave, modelo)
+        if resposta_grounding and fontes:
+            return 200, {"resposta": resposta_grounding, "fontes": fontes,
+                         "modo": "grounding"}
+    resultados = _busca_web(pedido)
+    fontes = [item["url"] for item in resultados]
+    if resultados and chave:
+        resumo = _resumir_com_gemini(pedido, resultados, chave, modelo)
+        if resumo:
+            return 200, {"resposta": resumo, "fontes": fontes,
+                         "modo": "web"}
+    if resultados:
+        linhas = ["Encontrei isto na internet sobre o teu pedido:"]
+        for item in resultados[:5]:
+            linha = "- " + item["titulo"]
+            if item["trecho"]:
+                linha += ": " + item["trecho"][:240]
+            linhas.append(linha)
+        return 200, {"resposta": chr(10).join(linhas), "fontes": fontes,
+                     "modo": "web-local"}
+    texto = pedido.lower()
+    sensivel_ao_tempo = any(palavra in texto for palavra in (
+        "hoje", "agora", "resultado", "noticia", "notícia", "preço",
+        "preco", "tempo", "jogo"))
+    if resposta_grounding and not sensivel_ao_tempo:
+        return 200, {"resposta": resposta_grounding, "fontes": [],
+                     "modo": "grounding"}
+    if ("aurélio" in texto or "aurelio" in texto
+            or "aurex-2006" in texto or "miumbo" in texto):
+        return 200, {
+            "resposta": ("Aurélio Lázaro Miumbo é o criador da Aurex IA e "
+                         "dono da empresa Aurex-2006. Não encontrei "
+                         "páginas públicas sobre ele nesta pesquisa."),
+            "fontes": [], "modo": "local"}
+    return 200, {
+        "resposta": ("Não consegui encontrar resultados na internet para "
+                     "esse pedido agora. Tenta outra vez daqui a pouco ou "
+                     "escreve o pedido de outra forma."),
+        "fontes": [], "modo": "local"}
 
 
 if __name__ == "__main__":
