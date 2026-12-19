@@ -643,19 +643,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/chat", "/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/pesquisar"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/pesquisar", "/responder-offline"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
         try:
             tamanho = int(self.headers.get("Content-Length") or 0)
-            if tamanho > (65536 if self.path in ("/chat", "/pesquisar") else 4096):
+            if tamanho > (65536 if self.path in ("/chat", "/pesquisar", "/responder-offline") else 4096):
                 return self._responder(400, "pedido demasiado grande")
             dados = json.loads(self.rfile.read(tamanho) or b"{}")
             if not isinstance(dados, dict):
                 return self._responder(400, "pedido invalido")
-            if self.path in ("/chat", "/pesquisar"):
-                status, corpo = responder_pesquisa(dados) if self.path == "/pesquisar" else responder_chat(dados)
+            if self.path in ("/chat", "/pesquisar", "/responder-offline"):
+                status, corpo = responder_offline(dados) if self.path == "/responder-offline" else responder_pesquisa(dados) if self.path == "/pesquisar" else responder_chat(dados)
                 return self._responder_json(status, corpo)
             if self.path == "/assinar-foto":
                 status, corpo = assinar_foto(dados)
@@ -1094,6 +1094,469 @@ def responder_pesquisa(dados):
                      "esse pedido agora. Tenta outra vez daqui a pouco ou "
                      "escreve o pedido de outra forma."),
         "fontes": [], "modo": "local"}
+
+
+if False:  # arranque real no fim do ficheiro, apos a rota /responder-offline
+    porta = int(os.environ.get("PORT", "10000"))
+    ThreadingHTTPServer(("0.0.0.0", porta), Handler).serve_forever()
+# ---------------------------------------------------------------------------
+# POST /responder-offline {chatID, meuUid, destinatarioUid, texto, mensagemKey}
+# -> {ok, respondeu, motivo}
+# A Aurex IA responde numa conversa privada enquanto o dono da conta
+# (destinatarioUid) esta offline, se ele tiver ligado
+# dados/<dono>/aurexAssistenciaConversas. O servidor confirma tudo na base
+# (conversa, mensagem real, dono offline, estado) antes de responder; o
+# pedido sozinho nao chega para inventar respostas. Sem segredos no codigo:
+# Firebase em FIREBASE_SERVICE_ACCOUNT_JSON e Gemini em IA_API_KEY (Render).
+# Este bloco fica apos a classe Handler e o arranque real do servidor esta
+# no fim do bloco, como a rota /pesquisar, para nao mexer nas rotas atuais.
+import unicodedata as _unicodedata
+
+
+def _aurex_ts_ms(valor):
+    """Timestamp em segundos ou milissegundos -> milissegundos (0 se invalido)."""
+    if isinstance(valor, bool):
+        return 0
+    try:
+        numero = float(valor)
+    except (TypeError, ValueError):
+        return 0
+    if numero <= 0:
+        return 0
+    return int(numero * 1000) if numero < 10_000_000_000 else int(numero)
+
+
+def _aurex_hora_agora():
+    # Hora de Mocambique (UTC+2), no formato HH:MM usado nas mensagens.
+    return time.strftime("%H:%M", time.gmtime(time.time() + 2 * 3600))
+
+
+def _aurex_sem_acentos(texto):
+    normalizado = _unicodedata.normalize("NFKD", str(texto or "").lower())
+    return "".join(c for c in normalizado if not _unicodedata.combining(c))
+
+
+def _aurex_pediu_dono(texto, nome_dono):
+    """True se a pessoa pede para falar com o dono em vez da Aurex IA."""
+    limpo = " " + re.sub(r"[^a-z0-9 ]+", " ", _aurex_sem_acentos(texto)) + " "
+    limpo = re.sub(r"\s+", " ", limpo)
+    padroes = [
+        r"\b(falar|fala|conversar|conversa|falo)\s+com\s+(o\s+|a\s+)?"
+        r"(dono|dona|ele|ela|proprietario|proprietaria|responsavel)\b",
+        r"\b(chama|chamar|avisa|avisar|notifica|notificar|diz|dizer|"
+        r"manda|mandar)\s+(o\s+|a\s+)?(dono|dona|ele|ela)\b",
+        r"\b(quero|chama|passa|passar|transfere|transferir)\s+"
+        r"(para\s+)?(o\s+|a\s+)?(dono|dona|humano|humana)\b",
+        r"\b(pessoa|atendimento|humano|humana)\s+real\b",
+        r"\bnao quero\s+(falar\s+)?com\s+(o\s+|a\s+)?"
+        r"(robo|ia|bot|assistente|maquina)\b",
+    ]
+    # "quero falar com <nome>" tambem conta, usando o primeiro nome do dono.
+    partes_nome = _aurex_sem_acentos(nome_dono).split()
+    if partes_nome and len(partes_nome[0]) >= 3:
+        primeiro_nome = re.escape(partes_nome[0])
+        padroes.append(
+            r"\b(falar|fala|conversar|conversa|chama|chamar|avisa|avisar)\s+"
+            r"(com\s+|o\s+|a\s+)?" + primeiro_nome + r"\b")
+        padroes.append(r"\bquero\s+(o\s+|a\s+)?" + primeiro_nome + r"\b")
+    if any(re.search(padrao, limpo) for padrao in padroes):
+        return True
+    # Pedido generico ("quero falar com alguem"), mas nao com a propria IA.
+    if re.search(r"\b(falar|conversar)\s+com\s+(a\s+|o\s+)?"
+                 r"(aurex|ia|robo|bot|assistente)\b", limpo):
+        return False
+    return bool(re.search(
+        r"\b(quero|preciso|gostaria|posso|deixa me|deixa)\s+"
+        r"(falar|conversar)\s+com\b", limpo))
+
+
+def _aurex_gravar_mensagem(chat_id, dono, nome_dono, texto, timestamp,
+                           tipo=None):
+    mensagem = {
+        "ID": dono,
+        "text": texto,
+        "aurexIA": True,
+        "aurexNome": nome_dono,
+        "hora": _aurex_hora_agora(),
+        "timestamp": timestamp,
+        "estado": "enviado",
+    }
+    if tipo:
+        mensagem["tipo"] = tipo
+    db.reference(f"chats/{chat_id}/mensagens").push(mensagem)
+
+
+def _aurex_atualizar_conversas(meu, dono, texto, timestamp):
+    # Mesmo padrao das conversas normais: ultimaMensagem/timestamp dos dois
+    # lados e naoLidas de quem recebe; so mexe em nos que ja existem.
+    for utilizador, outro, recebe in ((meu, dono, True), (dono, meu, False)):
+        referencia = db.reference(f"conversas/{utilizador}/{outro}")
+        atual = referencia.get()
+        if not isinstance(atual, dict):
+            continue
+        mudancas = {
+            "ultimaMensagem": texto[:120],
+            "timestamp": timestamp,
+            "removida": False,
+        }
+        if recebe:
+            try:
+                nao_lidas = int(atual.get("naoLidas") or 0)
+            except (TypeError, ValueError):
+                nao_lidas = 0
+            mudancas["naoLidas"] = nao_lidas + 1
+        referencia.update(mudancas)
+
+
+def _aurex_limpar_estado(chat_id, ativacao, dono, agora):
+    # Dono voltou: limpa pausa/aviso para a proxima vez, mas guarda o
+    # anti-duplicado para nao responder outra vez a mesma mensagem.
+    db.reference(f"chats/{chat_id}/aurexEstado").update({
+        "avisoMostrado": False,
+        "pausada": False,
+        "motivoPausa": None,
+        "pausadaEm": None,
+        "ativadoEm": ativacao,
+        "destinatarioUid": dono,
+        "atualizadoEm": agora,
+    })
+
+
+def _aurex_historico(chat_id, meu, dono, nome_meu, nome_dono):
+    try:
+        mensagens = (db.reference(f"chats/{chat_id}/mensagens")
+                     .order_by_child("timestamp").limit_to_last(30).get())
+    except Exception:
+        mensagens = db.reference(f"chats/{chat_id}/mensagens").get()
+    if not isinstance(mensagens, dict):
+        return []
+    itens = []
+    for chave, mensagem in mensagens.items():
+        if not isinstance(mensagem, dict):
+            continue
+        if mensagem.get("tipo") == "aurex_aviso":
+            continue
+        texto = mensagem.get("text") or mensagem.get("texto")
+        if not isinstance(texto, str) or not texto.strip():
+            continue
+        if mensagem.get("aurexIA") is True:
+            quem = f"Aurex IA (assistente de {nome_dono})"
+        elif mensagem.get("ID") == meu:
+            quem = nome_meu
+        elif mensagem.get("ID") == dono:
+            quem = nome_dono
+        else:
+            continue
+        itens.append((_aurex_ts_ms(mensagem.get("timestamp")), str(chave),
+                      quem, texto.strip()[:500]))
+    itens.sort()
+    return [f"{quem}: {texto}" for _ts, _chave, quem, texto in itens[-20:]]
+
+
+def _aurex_resposta_gemini(nome_dono, nome_meu, historico, texto):
+    # Mesmo padrao do /chat: IA_API_KEY/IA_API_URL/IA_MODEL do Render.
+    chave = os.environ.get("IA_API_KEY", "").strip()
+    if not chave:
+        return None
+    url = os.environ.get(
+        "IA_API_URL",
+        "https://generativelanguage.googleapis.com/v1beta/openai/"
+        "chat/completions").strip()
+    modelo = (os.environ.get("IA_MODEL", "gemini-3.5-flash-lite").strip()
+              or "gemini-3.5-flash-lite")
+    sistema = (
+        f"És a Aurex IA, assistente de {nome_dono}, e estás a responder "
+        f"nesta conversa privada enquanto {nome_dono} está offline. "
+        "Sê transparente: nunca digas nem dês a entender que és "
+        f"{nome_dono}; se perguntarem, confirma que és a Aurex IA a "
+        "ajudar enquanto a pessoa está offline. Responde na língua da "
+        "pessoa, em português simples e claro como se fala em Moçambique "
+        "se ela falar português, de forma natural, prestável e curta "
+        "(normalmente 1 a 4 frases). Usa o histórico da conversa para "
+        "manter o contexto. Não inventes factos sobre "
+        f"{nome_dono} nem assumas compromissos, preços, horários, "
+        "encontros ou decisões em nome dele/dela; quando não souberes "
+        f"ou for uma decisão pessoal, diz que {nome_dono} confirma "
+        "quando voltar. Não comeces a resposta com rótulos como "
+        "'Aurex IA:' e não uses markdown pesado."
+    )
+    conversa = "\n".join(historico) if historico else "(sem histórico)"
+    mensagens = [
+        {"role": "system", "content": sistema},
+        {"role": "user", "content": (
+            f"Histórico recente da conversa entre {nome_meu} e "
+            f"{nome_dono}:\n{conversa}\n\n"
+            f"Última mensagem de {nome_meu}: {texto}\n\n"
+            "Escreve só a tua resposta para enviar na conversa.")},
+    ]
+    corpo = json.dumps({"model": modelo, "messages": mensagens,
+                        "temperature": 0.7}).encode("utf-8")
+    pedido = urllib.request.Request(
+        url, data=corpo, method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + chave})
+    try:
+        with urllib.request.urlopen(pedido, timeout=30) as resposta_http:
+            resultado = json.loads(resposta_http.read().decode("utf-8"))
+        resposta = resultado["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return None
+    # Tira um eventual rotulo inicial que o modelo ponha apesar do pedido.
+    resposta = re.sub(r"^(aurex ia|assistente)\s*:\s*", "", resposta,
+                      flags=re.IGNORECASE)
+    return resposta[:2000] or None
+
+
+def _aurex_avisar_dono(chat_id, meu, dono, nome_meu, texto, mensagem_key,
+                       agora):
+    # Registo em notificacoes/ + push FCM data-only, como os outros avisos.
+    titulo = "🤖 Alguém quer falar contigo"
+    corpo = f"{nome_meu}: {texto[:160]}"
+    chave_aviso = re.sub(r"[^A-Za-z0-9_-]", "_",
+                         f"aurex_{chat_id}_{mensagem_key}")[:200]
+    db.reference(f"notificacoes/{dono}/{chave_aviso}").set({
+        "tipo": "aurex_pediu_dono",
+        "de": meu,
+        "nome": nome_meu,
+        "titulo": titulo,
+        "texto": texto[:300],
+        "chatID": chat_id,
+        "timestamp": agora,
+        "lida": False,
+    })
+    token = db.reference(f"dados/{dono}/fcmToken").get()
+    if not isinstance(token, str) or not token.strip():
+        return
+    mensagem = messaging.Message(
+        token=token,
+        data={
+            "tipo": "aurex_pediu_dono",
+            "titulo": titulo,
+            "corpo": corpo,
+            "texto": corpo,
+            "nome": nome_meu,
+            "remetenteUid": meu,
+            "destinatarioUid": dono,
+            "chatID": chat_id,
+            "timestamp": str(agora),
+        },
+        android=messaging.AndroidConfig(priority="high"),
+    )
+    try:
+        messaging.send(mensagem)
+    except messaging.UnregisteredError:
+        db.reference(f"dados/{dono}/fcmToken").delete()
+    except Exception:
+        pass  # o registo em notificacoes/ fica; a conversa nao pode falhar
+
+
+def responder_offline(dados):
+    """Devolve (status_http, corpo_json) para POST /responder-offline."""
+    def nao(motivo, status=200):
+        return status, {"ok": status < 300, "respondeu": False,
+                        "motivo": motivo}
+
+    if not isinstance(dados, dict):
+        return nao("pedido_invalido", 400)
+    chat_id = dados.get("chatID")
+    meu = dados.get("meuUid")
+    dono = dados.get("destinatarioUid")
+    texto_pedido = dados.get("texto")
+    mensagem_key = dados.get("mensagemKey")
+    if (not isinstance(chat_id, str) or not _CHAVE_AVISO.fullmatch(chat_id)
+            or not isinstance(meu, str) or not _UID.fullmatch(meu)
+            or not isinstance(dono, str) or not _UID.fullmatch(dono)
+            or meu == dono
+            or not isinstance(mensagem_key, str)
+            or not _CHAVE_AVISO.fullmatch(mensagem_key)
+            or not isinstance(texto_pedido, str)
+            or not texto_pedido.strip()):
+        return nao("pedido_invalido", 400)
+    texto_pedido = texto_pedido.strip()[:2000]
+    if not _sa:
+        return nao("firebase_nao_configurado")
+    agora = int(time.time() * 1000)
+    marcada = False
+    gravou = False
+    try:
+        perfil_dono = db.reference(f"dados/{dono}").get()
+        if not isinstance(perfil_dono, dict) or not perfil_dono:
+            return nao("utilizador_inexistente")
+        perfil_meu = db.reference(f"dados/{meu}").get()
+        if not isinstance(perfil_meu, dict) or not perfil_meu:
+            return nao("remetente_inexistente")
+        if perfil_dono.get("aurexAssistenciaConversas") is not True:
+            return nao("assistencia_desligada")
+        nome_dono = str(perfil_dono.get("nome") or "esta pessoa").strip()
+        nome_dono = nome_dono or "esta pessoa"
+        nome_meu = str(perfil_meu.get("nome") or "Alguém").strip() or "Alguém"
+        ativacao = _aurex_ts_ms(perfil_dono.get("aurexAssistenciaDesde"))
+
+        # A conversa tem de existir e a mensagem tem de ser real, desta
+        # conversa e de quem diz que a enviou (nunca da propria Aurex IA).
+        conversa_meu = db.reference(f"conversas/{meu}/{dono}").get()
+        conversa_dono = db.reference(f"conversas/{dono}/{meu}").get()
+        if (not isinstance(conversa_meu, dict)
+                and not isinstance(conversa_dono, dict)):
+            return nao("conversa_nao_encontrada")
+        participantes = db.reference(f"chats/{chat_id}/participantes").get()
+        if isinstance(participantes, (dict, list)) and participantes:
+            if meu not in participantes or dono not in participantes:
+                return nao("participante_invalido")
+        mensagem = db.reference(
+            f"chats/{chat_id}/mensagens/{mensagem_key}").get()
+        if not isinstance(mensagem, dict) or not mensagem:
+            return nao("mensagem_nao_encontrada")
+        if (mensagem.get("aurexIA") is True
+                or mensagem.get("tipo") == "aurex_aviso"):
+            return nao("mensagem_da_aurex")
+        if mensagem.get("ID") not in (None, meu):
+            return nao("mensagem_nao_e_do_remetente")
+        texto_real = mensagem.get("text") or mensagem.get("texto")
+        texto = (texto_real.strip()[:2000]
+                 if isinstance(texto_real, str) and texto_real.strip()
+                 else texto_pedido)
+        mensagem_ts = _aurex_ts_ms(mensagem.get("timestamp"))
+
+        estado = db.reference(f"chats/{chat_id}/aurexEstado").get()
+        if not isinstance(estado, dict):
+            estado = {}
+        # Nova ativacao da assistencia (ou outro dono): comeca do zero,
+        # mas guarda o anti-duplicado das mensagens ja respondidas.
+        if ((ativacao and _aurex_ts_ms(estado.get("ativadoEm")) != ativacao)
+                or estado.get("destinatarioUid") not in (None, dono)):
+            estado = {
+                "avisoMostrado": False,
+                "pausada": False,
+                "mensagensRespondidas": estado.get("mensagensRespondidas")
+                if isinstance(estado.get("mensagensRespondidas"), dict)
+                else {},
+            }
+        if not ativacao:
+            ativacao = _aurex_ts_ms(estado.get("ativadoEm")) or agora
+        respondidas = estado.get("mensagensRespondidas")
+        if not isinstance(respondidas, dict):
+            respondidas = {}
+        if (mensagem_key in respondidas
+                or estado.get("ultimaMensagemKeyRespondida") == mensagem_key):
+            return nao("mensagem_duplicada")
+
+        # O dono entrou nesta conversa depois de ativar a assistencia?
+        dono_entrou = max(
+            _aurex_ts_ms(estado.get("aurexDonoEntrou")),
+            _aurex_ts_ms(db.reference(
+                f"chats/{chat_id}/aurexDonoEntrou").get()),
+            _aurex_ts_ms(perfil_dono.get("aurexDonoEntrou")),
+        )
+        pausada_em = _aurex_ts_ms(estado.get("pausadaEm"))
+        if estado.get("pausada") is True:
+            if dono_entrou and pausada_em and dono_entrou > pausada_em:
+                # O dono ja entrou depois da pausa: limpa para a proxima
+                # e volta a avaliar esta mensagem normalmente.
+                estado["pausada"] = False
+                estado["avisoMostrado"] = False
+            else:
+                return nao("conversa_pausada")
+
+        ultimo_acesso = _aurex_ts_ms(perfil_dono.get("ultimoAcesso"))
+        dono_online = (perfil_dono.get("online") is True
+                       and (not ultimo_acesso
+                            or agora - ultimo_acesso < 180_000))
+        if dono_online:
+            _aurex_limpar_estado(chat_id, ativacao, dono, agora)
+            return nao("dono_online")
+        if (dono_entrou > ativacao
+                and (agora - dono_entrou < 180_000
+                     or (mensagem_ts and dono_entrou >= mensagem_ts))):
+            _aurex_limpar_estado(chat_id, ativacao, dono, agora)
+            return nao("dono_entrou_na_conversa")
+
+        pediu_dono = _aurex_pediu_dono(texto, nome_dono)
+        if pediu_dono:
+            resposta = (
+                f"Pronto, já encaminhei a tua mensagem para {nome_dono} "
+                "e avisei que queres falar diretamente. Agora é só "
+                f"aguardar: {nome_dono} responde aqui assim que puder. 🙏")
+        else:
+            historico = _aurex_historico(chat_id, meu, dono, nome_meu,
+                                         nome_dono)
+            resposta = _aurex_resposta_gemini(nome_dono, nome_meu,
+                                              historico, texto)
+            if not resposta:
+                return nao("ia_indisponivel")
+
+        # Marca a mensagem como respondida antes de gravar, para um pedido
+        # repetido nao gerar uma segunda resposta.
+        respondidas = dict(respondidas)
+        respondidas[mensagem_key] = agora
+        if len(respondidas) > 60:
+            antigas = sorted(respondidas,
+                             key=lambda c: _aurex_ts_ms(respondidas.get(c)))
+            for chave_antiga in antigas[:-60]:
+                respondidas.pop(chave_antiga, None)
+        referencia_estado = db.reference(f"chats/{chat_id}/aurexEstado")
+        referencia_estado.update({
+            "ativadoEm": ativacao,
+            "destinatarioUid": dono,
+            "mensagensRespondidas": respondidas,
+            "ultimaMensagemKeyRespondida": mensagem_key,
+            "atualizadoEm": agora,
+        })
+        marcada = True
+
+        if pediu_dono:
+            _aurex_avisar_dono(chat_id, meu, dono, nome_meu, texto,
+                               mensagem_key, agora)
+        if estado.get("avisoMostrado") is not True:
+            aviso = (
+                "🤖 Esta conversa está a ser respondida pela Aurex IA "
+                f"enquanto {nome_dono} está offline. Qualquer dúvida "
+                f"fala aqui; se pedires para falar com {nome_dono}, "
+                "ela encaminha.")
+            _aurex_gravar_mensagem(chat_id, dono, nome_dono, aviso, agora,
+                                   tipo="aurex_aviso")
+        _aurex_gravar_mensagem(chat_id, dono, nome_dono, resposta, agora + 1)
+        gravou = True
+        try:
+            _aurex_atualizar_conversas(meu, dono, resposta, agora + 1)
+        except Exception:
+            pass  # a resposta ja esta na conversa; isto e so a lista
+
+        mudancas_estado = {
+            "avisoMostrado": True,
+            "ativadoEm": ativacao,
+            "destinatarioUid": dono,
+            "ultimaRespostaEm": agora,
+            "atualizadoEm": agora,
+        }
+        if pediu_dono:
+            mudancas_estado.update({
+                "pausada": True,
+                "motivoPausa": "pediu_dono",
+                "pausadaEm": agora,
+            })
+            motivo = "pediu_dono_encaminhado"
+        else:
+            mudancas_estado.update({
+                "pausada": False,
+                "motivoPausa": None,
+                "pausadaEm": None,
+            })
+            motivo = "respondido"
+        referencia_estado.update(mudancas_estado)
+        return 200, {"ok": True, "respondeu": True, "motivo": motivo}
+    except Exception as erro:  # sem expor detalhes nem segredos
+        print(f"erro em /responder-offline: {type(erro).__name__}",
+              flush=True)
+        if marcada and not gravou:
+            try:
+                db.reference(
+                    f"chats/{chat_id}/aurexEstado/mensagensRespondidas"
+                ).update({mensagem_key: None})
+            except Exception:
+                pass
+        return nao("erro_interno")
+
 
 
 if __name__ == "__main__":
