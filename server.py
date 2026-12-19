@@ -1102,11 +1102,11 @@ if False:  # arranque real no fim do ficheiro, apos a rota /responder-offline
 # ---------------------------------------------------------------------------
 # POST /responder-offline {chatID, meuUid, destinatarioUid, texto, mensagemKey}
 # -> {ok, respondeu, motivo}
-# A Aurex IA responde numa conversa privada enquanto o dono da conta
-# (destinatarioUid) esta offline, se ele tiver ligado
+# A Aurex IA responde numa conversa privada enquanto a assistencia
+# estiver ativada (mesmo com o dono online/ocupado), se ele tiver ligado
 # dados/<dono>/aurexAssistenciaConversas. O servidor confirma tudo na base
-# (conversa, mensagem real, dono offline, estado) antes de responder; o
-# pedido sozinho nao chega para inventar respostas. Sem segredos no codigo:
+# (conversa, mensagem real, ativacao, estado) antes de responder; o
+# pedido sozinho nao chega. So pausa se a pessoa pedir o dono (push ao dono);
 # Firebase em FIREBASE_SERVICE_ACCOUNT_JSON e Gemini em IA_API_KEY (Render).
 # Este bloco fica apos a classe Handler e o arranque real do servidor esta
 # no fim do bloco, como a rota /pesquisar, para nao mexer nas rotas atuais.
@@ -1136,10 +1136,10 @@ def _aurex_sem_acentos(texto):
     return "".join(c for c in normalizado if not _unicodedata.combining(c))
 
 
-def _aurex_pediu_dono(texto, nome_dono):
+def _aurex_pediu_dono(texto, nome_dono, oferta_pendente=False):
     """True se a pessoa pede para falar com o dono em vez da Aurex IA."""
     limpo = " " + re.sub(r"[^a-z0-9 ]+", " ", _aurex_sem_acentos(texto)) + " "
-    limpo = re.sub(r"\s+", " ", limpo)
+    limpo = re.sub(r"\s+", " ", limpo); _aceitou = bool(oferta_pendente and re.fullmatch(r" (sim|sim por favor|quero|quero sim|pode|pode ser|aceito|ok|esta bem|conecta|conecta me|liga me a ele|liga me a ela) ", limpo))
     padroes = [
         r"\b(falar|fala|conversar|conversa|falo)\s+com\s+(o\s+|a\s+)?"
         r"(dono|dona|ele|ela|proprietario|proprietaria|responsavel)\b",
@@ -1147,7 +1147,7 @@ def _aurex_pediu_dono(texto, nome_dono):
         r"manda|mandar)\s+(o\s+|a\s+)?(dono|dona|ele|ela)\b",
         r"\b(quero|chama|passa|passar|transfere|transferir)\s+"
         r"(para\s+)?(o\s+|a\s+)?(dono|dona|humano|humana)\b",
-        r"\b(pessoa|atendimento|humano|humana)\s+real\b",
+        r"\b(pessoa|atendimento|humano|humana)\s+real\b", r"\b(conecta|conectar)\s+(me|com ele|com ela|ao dono|a dona|com o dono|com a dona)\b", r"\b(liga|ligar)\s+me\s+a\s+(ele|ela)\b",
         r"\bnao quero\s+(falar\s+)?com\s+(o\s+|a\s+)?"
         r"(robo|ia|bot|assistente|maquina)\b",
     ]
@@ -1159,7 +1159,7 @@ def _aurex_pediu_dono(texto, nome_dono):
             r"\b(falar|fala|conversar|conversa|chama|chamar|avisa|avisar)\s+"
             r"(com\s+|o\s+|a\s+)?" + primeiro_nome + r"\b")
         padroes.append(r"\bquero\s+(o\s+|a\s+)?" + primeiro_nome + r"\b")
-    if any(re.search(padrao, limpo) for padrao in padroes):
+    if _aceitou or any(re.search(padrao, limpo) for padrao in padroes):
         return True
     # Pedido generico ("quero falar com alguem"), mas nao com a propria IA.
     if re.search(r"\b(falar|conversar)\s+com\s+(a\s+|o\s+)?"
@@ -1209,10 +1209,10 @@ def _aurex_atualizar_conversas(meu, dono, texto, timestamp):
 
 
 def _aurex_limpar_estado(chat_id, ativacao, dono, agora):
-    # Dono voltou: limpa pausa/aviso para a proxima vez, mas guarda o
+    # Dono entrou apos pedido: limpa a pausa/aviso, mas guarda o
     # anti-duplicado para nao responder outra vez a mesma mensagem.
     db.reference(f"chats/{chat_id}/aurexEstado").update({
-        "avisoMostrado": False,
+        "avisoMostrado": False, "ofertaDonoPendente": False,
         "pausada": False,
         "motivoPausa": None,
         "pausadaEm": None,
@@ -1266,19 +1266,19 @@ def _aurex_resposta_gemini(nome_dono, nome_meu, historico, texto):
               or "gemini-3.5-flash-lite")
     sistema = (
         f"És a Aurex IA, assistente de {nome_dono}, e estás a responder "
-        f"nesta conversa privada enquanto {nome_dono} está offline. "
+        f"nesta conversa privada enquanto {nome_dono} está ausente ou ocupado. "
         "Sê transparente: nunca digas nem dês a entender que és "
         f"{nome_dono}; se perguntarem, confirma que és a Aurex IA a "
-        "ajudar enquanto a pessoa está offline. Responde na língua da "
+        "ajudar enquanto a pessoa está ausente ou ocupada. Responde na língua da "
         "pessoa, em português simples e claro como se fala em Moçambique "
         "se ela falar português, de forma natural, prestável e curta "
         "(normalmente 1 a 4 frases). Usa o histórico da conversa para "
         "manter o contexto. Não inventes factos sobre "
         f"{nome_dono} nem assumas compromissos, preços, horários, "
-        "encontros ou decisões em nome dele/dela; quando não souberes "
-        f"ou for uma decisão pessoal, diz que {nome_dono} confirma "
-        "quando voltar. Não comeces a resposta com rótulos como "
-        "'Aurex IA:' e não uses markdown pesado."
+        "encontros ou decisões em nome dele/dela. Se a pessoa perguntar "
+        "informação que não sabes, não está no histórico ou terias de "
+        "inventar, ou se for decisão pessoal dele/dela, responde só "
+        "'[[NAO_SEI]]'. Se aceitar/pedir falar com ele/dela, responde só '[[CONECTAR_DONO]]'. Não uses rótulos nem markdown pesado."
     )
     conversa = "\n".join(historico) if historico else "(sem histórico)"
     mensagens = [
@@ -1310,7 +1310,7 @@ def _aurex_resposta_gemini(nome_dono, nome_meu, historico, texto):
 def _aurex_avisar_dono(chat_id, meu, dono, nome_meu, texto, mensagem_key,
                        agora):
     # Registo em notificacoes/ + push FCM data-only, como os outros avisos.
-    titulo = "🤖 Alguém quer falar contigo"
+    titulo = f"🤖 Tem {nome_meu} que quer falar contigo"
     corpo = f"{nome_meu}: {texto[:160]}"
     chave_aviso = re.sub(r"[^A-Za-z0-9_-]", "_",
                          f"aurex_{chat_id}_{mensagem_key}")[:200]
@@ -1426,7 +1426,7 @@ def responder_offline(dados):
         if ((ativacao and _aurex_ts_ms(estado.get("ativadoEm")) != ativacao)
                 or estado.get("destinatarioUid") not in (None, dono)):
             estado = {
-                "avisoMostrado": False,
+                "avisoMostrado": False, "ofertaDonoPendente": False,
                 "pausada": False,
                 "mensagensRespondidas": estado.get("mensagensRespondidas")
                 if isinstance(estado.get("mensagensRespondidas"), dict)
@@ -1441,7 +1441,7 @@ def responder_offline(dados):
                 or estado.get("ultimaMensagemKeyRespondida") == mensagem_key):
             return nao("mensagem_duplicada")
 
-        # O dono entrou nesta conversa depois de ativar a assistencia?
+        # Dono entrou na conversa? So serve para limpar pausa apos pedido
         dono_entrou = max(
             _aurex_ts_ms(estado.get("aurexDonoEntrou")),
             _aurex_ts_ms(db.reference(
@@ -1454,37 +1454,24 @@ def responder_offline(dados):
                 # O dono ja entrou depois da pausa: limpa para a proxima
                 # e volta a avaliar esta mensagem normalmente.
                 estado["pausada"] = False
-                estado["avisoMostrado"] = False
+                estado["avisoMostrado"] = False; estado["ofertaDonoPendente"] = False; _aurex_limpar_estado(chat_id, ativacao, dono, agora)
             else:
                 return nao("conversa_pausada")
 
-        ultimo_acesso = _aurex_ts_ms(perfil_dono.get("ultimoAcesso"))
-        dono_online = (perfil_dono.get("online") is True
-                       and (not ultimo_acesso
-                            or agora - ultimo_acesso < 180_000))
-        if dono_online:
-            _aurex_limpar_estado(chat_id, ativacao, dono, agora)
-            return nao("dono_online")
-        if (dono_entrou > ativacao
-                and (agora - dono_entrou < 180_000
-                     or (mensagem_ts and dono_entrou >= mensagem_ts))):
-            _aurex_limpar_estado(chat_id, ativacao, dono, agora)
-            return nao("dono_entrou_na_conversa")
-
-        pediu_dono = _aurex_pediu_dono(texto, nome_dono)
+        nao_sabe = False; pediu_dono = _aurex_pediu_dono(texto, nome_dono, estado.get("ofertaDonoPendente") is True)
         if pediu_dono:
             resposta = (
-                f"Pronto, já encaminhei a tua mensagem para {nome_dono} "
-                "e avisei que queres falar diretamente. Agora é só "
+                f"Pronto, vou conectar-te com {nome_dono} e já "
+                "avisei que queres falar diretamente. Agora é só "
                 f"aguardar: {nome_dono} responde aqui assim que puder. 🙏")
         else:
             historico = _aurex_historico(chat_id, meu, dono, nome_meu,
                                          nome_dono)
             resposta = _aurex_resposta_gemini(nome_dono, nome_meu,
                                               historico, texto)
-            if not resposta:
-                return nao("ia_indisponivel")
-
+            nao_sabe = bool(resposta and "[[NAO_SEI]]" in resposta); conectar_dono = bool(resposta and "[[CONECTAR_DONO]]" in resposta); pediu_dono = pediu_dono or nao_sabe or conectar_dono; resposta = (f"Não tenho essa informação, por isso vou conectar-te com {nome_dono}. Já avisei e ele responde aqui assim que puder. 🙏" if nao_sabe else f"Pronto, vou conectar-te com {nome_dono}. Já avisei e ele responde aqui assim que puder. 🙏" if conectar_dono else resposta)
+        if not resposta: return nao("ia_indisponivel")
+            
         # Marca a mensagem como respondida antes de gravar, para um pedido
         # repetido nao gerar uma segunda resposta.
         respondidas = dict(respondidas)
@@ -1509,10 +1496,10 @@ def responder_offline(dados):
                                mensagem_key, agora)
         if estado.get("avisoMostrado") is not True:
             aviso = (
-                "🤖 Esta conversa está a ser respondida pela Aurex IA "
-                f"enquanto {nome_dono} está offline. Qualquer dúvida "
-                f"fala aqui; se pedires para falar com {nome_dono}, "
-                "ela encaminha.")
+                "Olá, sou a Aurex IA, assistência de "
+                f"{nome_dono}. Respondo as mensagens quando ele está "
+                "ausente/ocupado. Se quiseres falar com ele, posso "
+                "conectar-te com ele.")
             _aurex_gravar_mensagem(chat_id, dono, nome_dono, aviso, agora,
                                    tipo="aurex_aviso")
         _aurex_gravar_mensagem(chat_id, dono, nome_dono, resposta, agora + 1)
@@ -1523,7 +1510,7 @@ def responder_offline(dados):
             pass  # a resposta ja esta na conversa; isto e so a lista
 
         mudancas_estado = {
-            "avisoMostrado": True,
+            "avisoMostrado": True, "ofertaDonoPendente": bool(estado.get("avisoMostrado") is not True and not pediu_dono),
             "ativadoEm": ativacao,
             "destinatarioUid": dono,
             "ultimaRespostaEm": agora,
@@ -1535,7 +1522,7 @@ def responder_offline(dados):
                 "motivoPausa": "pediu_dono",
                 "pausadaEm": agora,
             })
-            motivo = "pediu_dono_encaminhado"
+            motivo = "nao_sabe_conectar_dono" if nao_sabe else "pediu_dono_encaminhado"
         else:
             mudancas_estado.update({
                 "pausada": False,
