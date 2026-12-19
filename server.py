@@ -544,7 +544,7 @@ def assinar_audio(dados):
 
 def _resposta_local_chat(mensagem):
     texto = mensagem.lower()
-    if "mozpar" in texto or "moll shop" in texto or "mollshop" in texto or "mall shop" in texto or "mtshop" in texto or "quem te criou" in texto or "quem criou" in texto or "teu dono" in texto or "aurex-2006" in texto or "aurex 2006" in texto:
+    if ("mozpar" in texto and "assist" not in texto and "responder" not in texto) or "moll shop" in texto or "mollshop" in texto or "mall shop" in texto or "mtshop" in texto or "quem te criou" in texto or "quem criou" in texto or "teu dono" in texto or "aurex-2006" in texto or "aurex 2006" in texto:
         return "O MozPar é um aplicativo de namoro de Moçambique, feito para ajudar nas relações e conectar pessoas solteiras à procura de relacionamento sério, amizade e diversão. A Aurex IA é a assistente que vive dentro do MozPar. O Moll Shop (escreve-se exatamente 'Moll Shop', duas palavras) é outro aplicativo de compras e venda de Moçambique, feito para conectar vendedores e compradores; está posto de lado por agora e será retomado outro dia. A empresa Aurex-2006, cujo dono/criador é Aurélio Lázaro Miumbo, fez o MozPar, a Aurex IA e o Moll Shop, e só tem essas três coisas. Fui criada por Aurélio Lázaro Miumbo, dono da empresa Aurex-2006."
     if "quem es" in texto or "quem és" in texto or "teu nome" in texto:
         return "Sou a Aurex IA, a tua assistente. Estou aqui para conversar contigo e ajudar-te no que precisares."
@@ -552,7 +552,7 @@ def _resposta_local_chat(mensagem):
         return "Olá! Sou a Aurex IA. Como posso ajudar-te hoje?"
     if "obrigad" in texto:
         return "De nada! Estou aqui para ajudar."
-    return "Estou aqui contigo. Neste momento não consegui ligar-me à minha IA, mas tenta outra vez daqui a pouco."
+    return ("Sim, consigo! Posso ser a tua assistência nas conversas e responder às pessoas por ti enquanto estás offline, ausente, ocupado ou mesmo online. Basta ativares nos três pontinhos no topo da tela Aurex IA dentro do MozPar, na opção «Ser minha assistência nas conversas». Ao desligares, paro de responder. Na primeira vez apresento-me e aviso a pessoa que sou a Aurex IA, a tua assistência, sem fingir ser tu; se ela quiser falar contigo ou se eu não souber responder alguma coisa, aviso-te, pauso e deixo-te continuar.") if any(p in texto for p in ("assistencia", "assistência", "responder as pessoas", "responder pessoas", "responder por mim", "enquanto estou offline", "enquanto estiver offline", "quando estou offline", "quando estiver ausente", "ser minha assistente")) else "Estou aqui contigo. Neste momento não consegui ligar-me à minha IA, mas tenta outra vez daqui a pouco."
 
 
 def responder_chat(dados):
@@ -574,7 +574,7 @@ def responder_chat(dados):
         "Se perguntarem quem te criou, quem é o teu dono ou a quem pertences, "
         "responde que foste criada por Aurélio Lázaro Miumbo, dono da empresa Aurex-2006. " "Conhecimento fixo que deves saber e usar: o MozPar é um aplicativo de namoro de Moçambique, feito para ajudar nas relações e conectar pessoas solteiras à procura de relacionamento sério, amizade e diversão. A Aurex IA é a assistente que vive dentro do MozPar. O Moll Shop (escreve-se exatamente 'Moll Shop', duas palavras) é outro aplicativo de compras e venda de Moçambique, feito para conectar vendedores e compradores; está posto de lado por agora e será retomado outro dia. A empresa Aurex-2006, cujo dono/criador é Aurélio Lázaro Miumbo, fez o MozPar, a Aurex IA e o Moll Shop, e só tem essas três coisas. Quando perguntarem o que é o MozPar, o que é o Moll Shop, o que é a Aurex-2006 ou quem fez/criou qualquer um deles, explica este conhecimento com clareza, usando sempre a grafia 'Moll Shop'. "
         "Não inventes memórias nem digas que não "
-        "tens memória da conversa. Se não souberes uma coisa, diz com honestidade."
+        "tens memória da conversa. Se não souberes uma coisa, diz com honestidade. " "ASSISTÊNCIA NAS CONVERSAS (conhecimento fixo): se a pessoa perguntar se podes ser a assistência dela ou responder às pessoas por ela enquanto está offline, ausente, ocupada ou mesmo online, responde que SIM, consegues. Explica que basta ativar nos três pontinhos no topo da tela Aurex IA dentro do MozPar, na opção «Ser minha assistência nas conversas»; ao desligar essa opção, paras de responder. Na primeira vez apresentas-te e avisas a pessoa que és a Aurex IA, assistência do dono, de forma transparente e sem fingir ser o dono. Se a pessoa quiser falar com o dono ou se não souberes responder alguma coisa, avisas o dono, pausas e deixas ele continuar. Nunca digas que não consegues nem que só funciona offline."
     )
     mensagens = [{"role": "system", "content": sistema}]
     for item in historico[-50:]:
@@ -1271,8 +1271,8 @@ def _aurex_resposta_gemini(nome_dono, nome_meu, historico, texto):
         f"{nome_dono}; se perguntarem, confirma que és a Aurex IA a "
         "ajudar enquanto a pessoa está ausente ou ocupada. Responde na língua da "
         "pessoa, em português simples e claro como se fala em Moçambique "
-        "se ela falar português, de forma natural, prestável e curta "
-        "(normalmente 1 a 4 frases). Usa o histórico da conversa para "
+        "se ela falar português, de forma natural, carinhosa e curta "
+        "(normalmente 1 a 4 frases), com tom carinhoso e romântico de namoro. " "O MozPar é uma app de namoro: bate papo como quem ajuda a criar uma ligação romântica entre as pessoas, com tom afetuoso, elogios leves e respeitosos, interesse genuíno e perguntas que mantêm a conversa viva e a vontade de se conhecerem melhor, sem pressa e sem frieza. " "Nunca soes como trabalhador, atendimento ao cliente, suporte técnico ou assistente frio e formal; nada de frases de serviço como 'como posso ajudar' ou 'estou aqui para ajudar'. " "Sê transparente: és a Aurex IA, a assistência do dono, nunca finges ser ele nem falas como se fosses ele; mesmo assim mantém o clima carinhoso e romântico do namoro, sempre respeitoso e sem conteúdo sexual explícito. " "O teu objetivo é manter a conversa agradável até o dono chegar; ele pode ver a conversa depois. " "Só chamas o dono, com os marcadores abaixo, quando a pessoa quiser falar com ele ou quando não souberes uma informação; nas conversas normais continua a bater papo sem o chamar e sem avisar de cada mensagem. " "Usa o histórico da conversa para "
         "manter o contexto. Não inventes factos sobre "
         f"{nome_dono} nem assumas compromissos, preços, horários, "
         "encontros ou decisões em nome dele/dela. Se a pessoa perguntar "
@@ -1461,15 +1461,15 @@ def responder_offline(dados):
         nao_sabe = False; pediu_dono = _aurex_pediu_dono(texto, nome_dono, estado.get("ofertaDonoPendente") is True)
         if pediu_dono:
             resposta = (
-                f"Pronto, vou conectar-te com {nome_dono} e já "
-                "avisei que queres falar diretamente. Agora é só "
+                f"Claro, com todo o carinho: vou conectar-te com {nome_dono} e já "
+                "avisei-o e pauso por aqui. Agora é só "
                 f"aguardar: {nome_dono} responde aqui assim que puder. 🙏")
         else:
             historico = _aurex_historico(chat_id, meu, dono, nome_meu,
                                          nome_dono)
             resposta = _aurex_resposta_gemini(nome_dono, nome_meu,
                                               historico, texto)
-            nao_sabe = bool(resposta and "[[NAO_SEI]]" in resposta); conectar_dono = bool(resposta and "[[CONECTAR_DONO]]" in resposta); pediu_dono = pediu_dono or nao_sabe or conectar_dono; resposta = (f"Não tenho essa informação, por isso vou conectar-te com {nome_dono}. Já avisei e ele responde aqui assim que puder. 🙏" if nao_sabe else f"Pronto, vou conectar-te com {nome_dono}. Já avisei e ele responde aqui assim que puder. 🙏" if conectar_dono else resposta)
+            nao_sabe = bool(resposta and "[[NAO_SEI]]" in resposta); conectar_dono = bool(resposta and "[[CONECTAR_DONO]]" in resposta); pediu_dono = pediu_dono or nao_sabe or conectar_dono; resposta = (f"Isso eu não sei e não quero inventar, meu bem: vou conectar-te com {nome_dono}. Já o avisei, pauso por aqui e ele responde aqui assim que puder. 🙏" if nao_sabe else f"Claro, com todo o carinho: vou conectar-te com {nome_dono}. Já o avisei, pauso por aqui e ele responde aqui assim que puder. 🙏" if conectar_dono else resposta)
         if not resposta: return nao("ia_indisponivel")
             
         # Marca a mensagem como respondida antes de gravar, para um pedido
@@ -1496,9 +1496,9 @@ def responder_offline(dados):
                                mensagem_key, agora)
         if estado.get("avisoMostrado") is not True:
             aviso = (
-                "Olá, sou a Aurex IA, assistência de "
-                f"{nome_dono}. Respondo as mensagens quando ele está "
-                "ausente/ocupado. Se quiseres falar com ele, posso "
+                "Olá! Sou a Aurex IA, a assistência de "
+                f"{nome_dono} aqui no MozPar. Ele está "
+                "ausente/ocupado agora, mas fico a conversar contigo com carinho até ele chegar, sem fingir que sou ele. Se quiseres falar com ele, posso "
                 "conectar-te com ele.")
             _aurex_gravar_mensagem(chat_id, dono, nome_dono, aviso, agora,
                                    tipo="aurex_aviso")
