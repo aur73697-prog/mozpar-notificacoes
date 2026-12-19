@@ -544,8 +544,8 @@ def assinar_audio(dados):
 
 def _resposta_local_chat(mensagem):
     texto = mensagem.lower()
-    if "quem te criou" in texto or "quem criou" in texto or "teu dono" in texto or "aurex-2006" in texto:
-        return "Fui criada por Aurélio Lázaro Miumbo, dono da empresa Aurex-2006."
+    if "mozpar" in texto or "moll shop" in texto or "mollshop" in texto or "mall shop" in texto or "mtshop" in texto or "quem te criou" in texto or "quem criou" in texto or "teu dono" in texto or "aurex-2006" in texto or "aurex 2006" in texto:
+        return "O MozPar é um aplicativo de namoro de Moçambique, feito para ajudar nas relações e conectar pessoas solteiras à procura de relacionamento sério, amizade e diversão. A Aurex IA é a assistente que vive dentro do MozPar. O Moll Shop (escreve-se exatamente 'Moll Shop', duas palavras) é outro aplicativo de compras e venda de Moçambique, feito para conectar vendedores e compradores; está posto de lado por agora e será retomado outro dia. A empresa Aurex-2006, cujo dono/criador é Aurélio Lázaro Miumbo, fez o MozPar, a Aurex IA e o Moll Shop, e só tem essas três coisas. Fui criada por Aurélio Lázaro Miumbo, dono da empresa Aurex-2006."
     if "quem es" in texto or "quem és" in texto or "teu nome" in texto:
         return "Sou a Aurex IA, a tua assistente. Estou aqui para conversar contigo e ajudar-te no que precisares."
     if texto.strip() in ("ola", "olá", "oi", "bom dia", "boa tarde", "boa noite"):
@@ -572,7 +572,7 @@ def responder_chat(dados):
         "e usa isso naturalmente quando for relevante, tratando a pessoa pelo "
         "nome se ela o tiver dito. "
         "Se perguntarem quem te criou, quem é o teu dono ou a quem pertences, "
-        "responde que foste criada por Aurélio Lázaro Miumbo, dono da empresa Aurex-2006. "
+        "responde que foste criada por Aurélio Lázaro Miumbo, dono da empresa Aurex-2006. " "Conhecimento fixo que deves saber e usar: o MozPar é um aplicativo de namoro de Moçambique, feito para ajudar nas relações e conectar pessoas solteiras à procura de relacionamento sério, amizade e diversão. A Aurex IA é a assistente que vive dentro do MozPar. O Moll Shop (escreve-se exatamente 'Moll Shop', duas palavras) é outro aplicativo de compras e venda de Moçambique, feito para conectar vendedores e compradores; está posto de lado por agora e será retomado outro dia. A empresa Aurex-2006, cujo dono/criador é Aurélio Lázaro Miumbo, fez o MozPar, a Aurex IA e o Moll Shop, e só tem essas três coisas. Quando perguntarem o que é o MozPar, o que é o Moll Shop, o que é a Aurex-2006 ou quem fez/criou qualquer um deles, explica este conhecimento com clareza, usando sempre a grafia 'Moll Shop'. "
         "Não inventes memórias nem digas que não "
         "tens memória da conversa. Se não souberes uma coisa, diz com honestidade."
     )
@@ -849,7 +849,7 @@ def _gemini_grounding(pedido, chave, modelo):
         "não inventes placares. Se perguntarem quem é Aurélio Lázaro "
         "Miumbo ou a Aurex-2006, responde com o que encontrares; se a "
         "internet não trouxer nada, diz que ele é o criador da Aurex IA "
-        "e dono da empresa Aurex-2006. Pedido: " + pedido)
+        "e dono da empresa Aurex-2006. " "Conhecimento fixo que deves saber e usar: o MozPar é um aplicativo de namoro de Moçambique, feito para ajudar nas relações e conectar pessoas solteiras à procura de relacionamento sério, amizade e diversão. A Aurex IA é a assistente que vive dentro do MozPar. O Moll Shop (escreve-se exatamente 'Moll Shop', duas palavras) é outro aplicativo de compras e venda de Moçambique, feito para conectar vendedores e compradores; está posto de lado por agora e será retomado outro dia. A empresa Aurex-2006, cujo dono/criador é Aurélio Lázaro Miumbo, fez o MozPar, a Aurex IA e o Moll Shop, e só tem essas três coisas. Quando perguntarem o que é o MozPar, o que é o Moll Shop, o que é a Aurex-2006 ou quem fez/criou qualquer um deles, explica este conhecimento com clareza, usando sempre a grafia 'Moll Shop'. Pedido: " + pedido)
     corpo = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "tools": [{"google_search": {}}],
@@ -1022,7 +1022,7 @@ def _resumir_com_gemini(pedido, resultados, chave, modelo):
             "recebidos. Não inventes factos, datas nem placares de "
             "futebol; se os resultados não confirmarem o que foi "
             "pedido, diz isso com honestidade. Resume o essencial e "
-            "menciona as datas quando forem relevantes. Se perguntarem quem é Aurélio Lázaro Miumbo ou a Aurex-2006 e os resultados não trouxerem nada sobre ele, diz que não encontraste páginas públicas e que ele é o criador da Aurex IA e dono da empresa Aurex-2006.")},
+            "menciona as datas quando forem relevantes. Conhecimento fixo que deves saber e usar: o MozPar é um aplicativo de namoro de Moçambique, feito para ajudar nas relações e conectar pessoas solteiras à procura de relacionamento sério, amizade e diversão. A Aurex IA é a assistente que vive dentro do MozPar. O Moll Shop (escreve-se exatamente 'Moll Shop', duas palavras) é outro aplicativo de compras e venda de Moçambique, feito para conectar vendedores e compradores; está posto de lado por agora e será retomado outro dia. A empresa Aurex-2006, cujo dono/criador é Aurélio Lázaro Miumbo, fez o MozPar, a Aurex IA e o Moll Shop, e só tem essas três coisas. Quando perguntarem o que é o MozPar, o que é o Moll Shop, o que é a Aurex-2006 ou quem fez/criou qualquer um deles, explica este conhecimento com clareza, usando sempre a grafia 'Moll Shop'. Se perguntarem quem é Aurélio Lázaro Miumbo ou a Aurex-2006 e os resultados não trouxerem nada sobre ele, diz que não encontraste páginas públicas e que ele é o criador da Aurex IA e dono da empresa Aurex-2006.")},
         {"role": "user", "content": (
             "Pedido: " + pedido + chr(10) + chr(10)
             + "Resultados da pesquisa:" + chr(10)
@@ -1083,11 +1083,11 @@ def responder_pesquisa(dados):
         return 200, {"resposta": resposta_grounding, "fontes": [],
                      "modo": "grounding"}
     if ("aurélio" in texto or "aurelio" in texto
-            or "aurex-2006" in texto or "miumbo" in texto):
+            or "aurex-2006" in texto or "miumbo" in texto or "mozpar" in texto or "moll shop" in texto or "mollshop" in texto or "mall shop" in texto or "mtshop" in texto):
         return 200, {
-            "resposta": ("Aurélio Lázaro Miumbo é o criador da Aurex IA e "
-                         "dono da empresa Aurex-2006. Não encontrei "
-                         "páginas públicas sobre ele nesta pesquisa."),
+            "resposta": ("O MozPar é um aplicativo de namoro de Moçambique, feito para ajudar nas relações e conectar pessoas solteiras à procura de relacionamento sério, amizade e diversão. A Aurex IA é a assistente que vive dentro do MozPar. O Moll Shop (escreve-se exatamente 'Moll Shop', duas palavras) é outro aplicativo de compras e venda de Moçambique, feito para conectar vendedores e compradores; está posto de lado por agora e será retomado outro dia. A empresa Aurex-2006, cujo dono/criador é Aurélio Lázaro Miumbo, fez o MozPar, a Aurex IA e o Moll Shop, e só tem essas três coisas. Aurélio Lázaro Miumbo é o criador da Aurex IA e "
+                         "dono da empresa Aurex-2006. "
+                         "Isto é conhecimento fixo da Aurex IA."),
             "fontes": [], "modo": "local"}
     return 200, {
         "resposta": ("Não consegui encontrar resultados na internet para "
