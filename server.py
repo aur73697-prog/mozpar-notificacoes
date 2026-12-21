@@ -625,7 +625,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(corpo)
 
     def do_GET(self):
-        if (self.path.split("?", 1)[0].rstrip("/") or "/") in ("/", "/health"):
+        if (self.path.split("?", 1)[0].rstrip("/") or "/") == "/turn":
+            app_metered = os.environ.get("METERED_APP", "").strip()
+            chave_metered = os.environ.get("METERED_API_KEY", "").strip()
+            if not app_metered or not chave_metered:
+                self._responder_json(503, {"ok": False, "mensagem": "TURN nao configurado", "iceServers": []})
+                return
+            try:
+                url_turn = "https://" + app_metered + ".metered.live/api/v1/turn/credentials?apiKey=" + chave_metered
+                with urllib.request.urlopen(url_turn, timeout=10) as resposta_turn:
+                    dados_turn = json.loads(resposta_turn.read().decode("utf-8"))
+                servidores = dados_turn if isinstance(dados_turn, list) else dados_turn.get("iceServers", [])
+                self._responder_json(200, {"ok": True, "iceServers": servidores})
+            except Exception:
+                self._responder_json(502, {"ok": False, "mensagem": "falha ao obter TURN", "iceServers": []})
+        elif (self.path.split("?", 1)[0].rstrip("/") or "/") in ("/", "/health"):
             self._responder(200, "ok")
         else:
             self._responder(404, "nao encontrado")
