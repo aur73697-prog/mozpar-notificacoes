@@ -625,6 +625,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(corpo)
 
     def do_GET(self):
+        caminho_google = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if caminho_google in ("/google/entrar", "/google/callback"):
+            from servidor_google import tratar_google
+            tratar_google(self, caminho_google)
+            return
         if (self.path.split("?", 1)[0].rstrip("/") or "/") == "/turn":
             app_metered = os.environ.get("METERED_APP", "").strip()
             chave_metered = os.environ.get("METERED_API_KEY", "").strip()
