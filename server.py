@@ -58,6 +58,12 @@ recente (ate 7 dias) e premiumAte ainda nao acabou; le o token
 em dados/<uid>/fcmToken e envia FCM parabens Premium
 (tipo "premium_parabens"), prioridade alta Android.
 
+Endpoint POST /notificar-desbanido
+Corpo JSON: {"uid": "...", "timestamp": 1234567890}
+Confirma em dados/<uid> que ban esta false e o timestamp e
+recente (ate 7 dias); le dados/<uid>/fcmToken e envia FCM
+conta desbanida (tipo "conta_desbanida"), prioridade alta.
+
 Endpoint POST /notificar-online
 Corpo JSON: {"remetenteUid": "...", "timestamp": 1234567890}
 Confirma em dados/REMETENTE que online=true e ultimoAcesso ha menos
@@ -598,6 +604,61 @@ def enviar_push_premium(uid):
     return 200, {"ok": True, "mensagem": "parabens premium enviado"}
 
 
+_ultimo_push_desbanido = {}  # uid -> timestamp ja enviado
+
+
+def enviar_push_desbanido(uid, timestamp):
+    """Conta desbanida: so se ban estiver mesmo false na base."""
+    if not _sa:
+        return 503, {"ok": False, "mensagem": "servidor sem Firebase"}
+    dados_user = db.reference(f"dados/{uid}").get() or {}
+    if not isinstance(dados_user, dict):
+        return 409, {"ok": False, "mensagem": "utilizador nao encontrado"}
+    ban = dados_user.get("ban")
+    if not (ban is False or str(ban).lower() in ("false", "0", "none")):
+        return 409, {"ok": False, "mensagem": "conta continua banida"}
+    ts = _premium_ms(timestamp)
+    agora_ms = int(time.time() * 1000)
+    if ts <= 0 or agora_ms - ts > 7 * 86400000 or ts - agora_ms > 86400000:
+        return 409, {"ok": False, "mensagem": "desbanimento nao e recente"}
+    if _ultimo_push_desbanido.get(uid, 0) >= ts:
+        return 200, {"ok": True, "mensagem": "aviso desbanido ja enviado"}
+    token = dados_user.get("fcmToken")
+    if not token or not isinstance(token, str):
+        return 200, {"ok": False, "mensagem": "utilizador sem token FCM"}
+    titulo = "Conta desbanida"
+    texto = "Já podes voltar ao MozPar."
+    mensagem = messaging.Message(
+        token=token,
+        notification=messaging.Notification(title=titulo, body=texto),
+        data={
+            "tipo": "conta_desbanida",
+            "destinatarioUid": uid,
+            "titulo": titulo,
+            "texto": texto,
+            "timestamp": str(ts),
+        },
+        android=messaging.AndroidConfig(
+            priority="high",
+            ttl=timedelta(days=3),
+            notification=messaging.AndroidNotification(
+                channel_id="mozpar_mensagens",
+                icon="notif205_logo",
+                color="#2962FF",
+            ),
+        ),
+    )
+    try:
+        messaging.send(mensagem)
+    except messaging.UnregisteredError:
+        db.reference(f"dados/{uid}/fcmToken").delete()
+        return 200, {"ok": False, "mensagem": "token FCM invalido"}
+    except Exception:
+        return 502, {"ok": False, "mensagem": "falha ao enviar FCM"}
+    _ultimo_push_desbanido[uid] = ts
+    return 200, {"ok": True, "mensagem": "aviso desbanido enviado"}
+
+
 def _dentro_do_limite(ip):
     agora = time.time()
     recentes = [t for t in _pedidos.get(ip, []) if agora - t < 60]
@@ -804,7 +865,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/chat", "/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-admin", "/notificar-premium", "/pesquisar", "/responder-offline"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-admin", "/notificar-premium", "/notificar-desbanido", "/pesquisar", "/responder-offline"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -853,6 +914,22 @@ class Handler(BaseHTTPRequestHandler):
                     status, corpo = enviar_push_online(remetente, timestamp)
                 except Exception:
                     return self._responder(500, "erro interno")
+                return self._responder_json(status, corpo)
+            if self.path == "/notificar-desbanido":
+                uid = dados.get("uid") or dados.get("destinatarioUid")
+                if not isinstance(uid, str) or not _UID.fullmatch(uid):
+                    return self._responder_json(
+                        400, {"ok": False, "mensagem": "uid invalido"})
+                timestamp = dados.get("timestamp")
+                if isinstance(timestamp, bool) or not isinstance(
+                        timestamp, (int, float)) or timestamp <= 0:
+                    return self._responder_json(
+                        400, {"ok": False, "mensagem": "timestamp invalido"})
+                try:
+                    status, corpo = enviar_push_desbanido(uid, timestamp)
+                except Exception:
+                    return self._responder_json(
+                        500, {"ok": False, "mensagem": "erro interno"})
                 return self._responder_json(status, corpo)
             if self.path == "/notificar-premium":
                 uid = dados.get("uid") or dados.get("destinatarioUid")
