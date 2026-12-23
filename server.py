@@ -511,10 +511,12 @@ def enviar_push_admin(tipo, titulo, texto, evento_id):
                 "texto": texto[:200],
                 "id": evento_id,
             },
-            android=messaging.AndroidConfig(
-                priority="high",
-                notification=messaging.AndroidNotification(
-                    channel_id="painel_avisos")),
+            # Data-only: sem payload notification. A biblioteca
+            # FCM antiga do Sketchware cria PendingIntent sem
+            # FLAG_IMMUTABLE ao mostrar notification em
+            # target 31+ e a app cai. Quem mostra e o servico
+            # do painel, com titulo/texto vindos dos data.
+            android=messaging.AndroidConfig(priority="high"),
         )
         try:
             messaging.send(mensagem)
@@ -573,7 +575,6 @@ def enviar_push_premium(uid):
     texto = "Toca para ver os teus benefícios Premium."
     mensagem = messaging.Message(
         token=token,
-        notification=messaging.Notification(title=titulo, body=texto),
         data={
             "tipo": "premium_parabens",
             "destinatarioUid": uid,
@@ -583,15 +584,11 @@ def enviar_push_premium(uid):
             "premiumAte": str(ate),
             "premiumPlano": plano,
         },
+        # Data-only alta prioridade (ver nota no push admin):
+        # titulo/texto vao nos data e a app cria a
+        # notificacao com logo e FLAG_IMMUTABLE.
         android=messaging.AndroidConfig(
-            priority="high",
-            ttl=timedelta(days=3),
-            notification=messaging.AndroidNotification(
-                channel_id="mozpar_mensagens",
-                icon="notif205_logo",
-                color="#2962FF",
-            ),
-        ),
+            priority="high", ttl=timedelta(days=3)),
     )
     try:
         messaging.send(mensagem)
@@ -630,7 +627,6 @@ def enviar_push_desbanido(uid, timestamp):
     texto = "Já podes voltar ao MozPar."
     mensagem = messaging.Message(
         token=token,
-        notification=messaging.Notification(title=titulo, body=texto),
         data={
             "tipo": "conta_desbanida",
             "destinatarioUid": uid,
@@ -638,15 +634,11 @@ def enviar_push_desbanido(uid, timestamp):
             "texto": texto,
             "timestamp": str(ts),
         },
+        # Data-only alta prioridade (ver nota no push admin):
+        # titulo/texto vao nos data e a app cria a
+        # notificacao com logo e FLAG_IMMUTABLE.
         android=messaging.AndroidConfig(
-            priority="high",
-            ttl=timedelta(days=3),
-            notification=messaging.AndroidNotification(
-                channel_id="mozpar_mensagens",
-                icon="notif205_logo",
-                color="#2962FF",
-            ),
-        ),
+            priority="high", ttl=timedelta(days=3)),
     )
     try:
         messaging.send(mensagem)
