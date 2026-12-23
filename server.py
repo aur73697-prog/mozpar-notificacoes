@@ -472,7 +472,14 @@ def enviar_push_admin(tipo, titulo, texto, evento_id):
           "conta": "dados"}.get(tipo)
     if no is None:
         return 400, "tipo invalido"
-    if db.reference(f"{no}/{evento_id}").get() is None:
+    # Conta por email: o aviso sai antes do perfil ser gravado,
+    # por isso espera um pouco ate dados/<uid> aparecer.
+    tentativas = 16 if tipo == "conta" else 1
+    for _ in range(tentativas):
+        if db.reference(f"{no}/{evento_id}").get() is not None:
+            break
+        time.sleep(0.5)
+    else:
         return 404, "evento nao existe"
     chave = (tipo, evento_id)
     if _ultimo_push_admin.get(chave):
