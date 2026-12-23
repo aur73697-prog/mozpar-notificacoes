@@ -456,6 +456,59 @@ _UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _CHAVE_AVISO = re.compile(r"^[^/.$#\[\]\x00-\x1f\x7f]{1,256}$")
 
 
+_ultimo_push_admin = {}  # (tipo, id) -> True, para nao repetir o mesmo aviso
+
+
+def enviar_push_admin(tipo, titulo, texto, evento_id):
+    """Avisa o painel admin por FCM: denuncia nova, bug novo, conta nova.
+
+    So envia se o evento existir mesmo na base de dados (denuncias/<id>,
+    bugs/<id> ou dados/<id>), para ninguem inventar avisos. Tokens vem
+    de painelTokens/<uid>, so de contas que estao em admins/.
+    Devolve (status_http, mensagem)."""
+    if not _sa:
+        return 503, "servidor sem FIREBASE_SERVICE_ACCOUNT_JSON"
+    no = {"denuncia": "denuncias", "bug": "bugs",
+          "conta": "dados"}.get(tipo)
+    if no is None:
+        return 400, "tipo invalido"
+    if db.reference(f"{no}/{evento_id}").get() is None:
+        return 404, "evento nao existe"
+    chave = (tipo, evento_id)
+    if _ultimo_push_admin.get(chave):
+        return 200, "aviso ja enviado para este evento"
+    admins = db.reference("admins").get() or {}
+    tokens = db.reference("painelTokens").get() or {}
+    enviados = 0
+    for uid, token in tokens.items():
+        if admins.get(uid) is not True or not token:
+            continue
+        mensagem = messaging.Message(
+            token=str(token),
+            data={
+                "tipo": tipo,
+                "titulo": titulo[:80],
+                "texto": texto[:200],
+                "id": evento_id,
+            },
+            android=messaging.AndroidConfig(
+                priority="high",
+                notification=messaging.AndroidNotification(
+                    channel_id="painel_avisos")),
+        )
+        try:
+            messaging.send(mensagem)
+            enviados += 1
+        except messaging.UnregisteredError:
+            db.reference(f"painelTokens/{uid}").delete()
+        except Exception:
+            pass
+    _ultimo_push_admin[chave] = True
+    if enviados == 0:
+        return 200, "sem token de painel admin registado"
+    return 200, f"aviso admin enviado ({enviados})"
+
+
 def _dentro_do_limite(ip):
     agora = time.time()
     recentes = [t for t in _pedidos.get(ip, []) if agora - t < 60]
@@ -662,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/chat", "/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/pesquisar", "/responder-offline"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-admin", "/pesquisar", "/responder-offline"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -712,6 +765,25 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     return self._responder(500, "erro interno")
                 return self._responder_json(status, corpo)
+            if self.path == "/notificar-admin":
+                tipo = dados.get("tipo")
+                if tipo not in ("denuncia", "bug", "conta"):
+                    return self._responder(400, "tipo invalido")
+                evento_id = dados.get("id")
+                if (not isinstance(evento_id, str)
+                        or not _UID.fullmatch(evento_id)):
+                    return self._responder(400, "id invalido")
+                titulo = dados.get("titulo", "")
+                texto = dados.get("texto", "")
+                if not isinstance(titulo, str) or not isinstance(texto, str):
+                    return self._responder(400, "titulo/texto invalidos")
+                try:
+                    status, mensagem = enviar_push_admin(
+                        tipo, titulo.strip() or "Aviso MozPar",
+                        texto.strip(), evento_id)
+                except Exception:
+                    return self._responder(500, "erro interno")
+                return self._responder(status, mensagem)
             if not (_UID.match(str(dados.get("remetenteUid", "")))
                     and _UID.match(str(dados.get("destinatarioUid", "")))):
                 return self._responder(400, "uid invalido")
