@@ -51,6 +51,13 @@ Confirma em notificacoes/DESTINATARIO/REMETENTE que tipo esta em
 Push data-only de prioridade alta Android para o token do destinatario
 (tipo "match" se match ou tipo="match", senao "gosto").
 
+Endpoint POST /notificar-premium
+Corpo JSON: {"uid": "..."}
+Confirma em dados/<uid> que premium esta ativo, premiumDesde e
+recente (ate 7 dias) e premiumAte ainda nao acabou; le o token
+em dados/<uid>/fcmToken e envia FCM parabens Premium
+(tipo "premium_parabens"), prioridade alta Android.
+
 Endpoint POST /notificar-online
 Corpo JSON: {"remetenteUid": "...", "timestamp": 1234567890}
 Confirma em dados/REMETENTE que online=true e ultimoAcesso ha menos
@@ -516,6 +523,81 @@ def enviar_push_admin(tipo, titulo, texto, evento_id):
     return 200, f"aviso admin enviado ({enviados})"
 
 
+_ultimo_push_premium = {}  # uid -> premiumDesde ja enviado
+
+
+def _premium_ms(valor):
+    try:
+        t = float(valor)
+    except (TypeError, ValueError):
+        return 0
+    if 0 < t < 100000000000:
+        t *= 1000
+    return int(t)
+
+
+def enviar_push_premium(uid):
+    """Parabens Premium: so se a ativacao existir mesmo na base.
+
+    Confirma premium ativo, premiumDesde recente (7 dias) e
+    premiumAte no futuro. Anti-duplicado por premiumDesde.
+    Devolve (status_http, dict_json)."""
+    if not _sa:
+        return 503, {"ok": False, "mensagem": "servidor sem Firebase"}
+    dados_user = db.reference(f"dados/{uid}").get() or {}
+    if not isinstance(dados_user, dict):
+        return 409, {"ok": False, "mensagem": "utilizador nao encontrado"}
+    premium = dados_user.get("premium")
+    if not (premium is True or str(premium).lower() in ("true", "1")):
+        return 409, {"ok": False, "mensagem": "premium nao esta ativo"}
+    desde = _premium_ms(dados_user.get("premiumDesde"))
+    ate = _premium_ms(dados_user.get("premiumAte"))
+    agora_ms = int(time.time() * 1000)
+    if desde <= 0 or agora_ms - desde > 7 * 86400000 or desde - agora_ms > 86400000:
+        return 409, {"ok": False, "mensagem": "ativacao premium nao e recente"}
+    if ate > 0 and ate <= agora_ms:
+        return 409, {"ok": False, "mensagem": "premium ja acabou"}
+    if _ultimo_push_premium.get(uid, 0) >= desde:
+        return 200, {"ok": True, "mensagem": "parabens ja enviado"}
+    token = dados_user.get("fcmToken")
+    if not token or not isinstance(token, str):
+        return 200, {"ok": False, "mensagem": "utilizador sem token FCM"}
+    plano = str(dados_user.get("premiumPlano") or "")
+    titulo = "Parabéns! Já és Premium"
+    texto = "Toca para ver os teus benefícios Premium."
+    mensagem = messaging.Message(
+        token=token,
+        notification=messaging.Notification(title=titulo, body=texto),
+        data={
+            "tipo": "premium_parabens",
+            "destinatarioUid": uid,
+            "titulo": titulo,
+            "texto": texto,
+            "premiumDesde": str(desde),
+            "premiumAte": str(ate),
+            "premiumPlano": plano,
+        },
+        android=messaging.AndroidConfig(
+            priority="high",
+            ttl=timedelta(days=3),
+            notification=messaging.AndroidNotification(
+                channel_id="mozpar_mensagens",
+                icon="notif205_logo",
+                color="#2962FF",
+            ),
+        ),
+    )
+    try:
+        messaging.send(mensagem)
+    except messaging.UnregisteredError:
+        db.reference(f"dados/{uid}/fcmToken").delete()
+        return 200, {"ok": False, "mensagem": "token FCM invalido"}
+    except Exception:
+        return 502, {"ok": False, "mensagem": "falha ao enviar FCM"}
+    _ultimo_push_premium[uid] = desde
+    return 200, {"ok": True, "mensagem": "parabens premium enviado"}
+
+
 def _dentro_do_limite(ip):
     agora = time.time()
     recentes = [t for t in _pedidos.get(ip, []) if agora - t < 60]
@@ -722,7 +804,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/chat", "/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-admin", "/pesquisar", "/responder-offline"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-admin", "/notificar-premium", "/pesquisar", "/responder-offline"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -771,6 +853,17 @@ class Handler(BaseHTTPRequestHandler):
                     status, corpo = enviar_push_online(remetente, timestamp)
                 except Exception:
                     return self._responder(500, "erro interno")
+                return self._responder_json(status, corpo)
+            if self.path == "/notificar-premium":
+                uid = dados.get("uid") or dados.get("destinatarioUid")
+                if not isinstance(uid, str) or not _UID.fullmatch(uid):
+                    return self._responder_json(
+                        400, {"ok": False, "mensagem": "uid invalido"})
+                try:
+                    status, corpo = enviar_push_premium(uid)
+                except Exception:
+                    return self._responder_json(
+                        500, {"ok": False, "mensagem": "erro interno"})
                 return self._responder_json(status, corpo)
             if self.path == "/notificar-admin":
                 tipo = dados.get("tipo")
