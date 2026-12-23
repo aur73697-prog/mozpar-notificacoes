@@ -651,6 +651,89 @@ def enviar_push_desbanido(uid, timestamp):
     return 200, {"ok": True, "mensagem": "aviso desbanido enviado"}
 
 
+_ultimo_push_atualizacao = 0  # timestamp ja enviado a todos
+
+
+def enviar_push_atualizacao():
+    """Atualizacao enviada pelo painel: avisa todos por FCM.
+
+    So envia se config/atualizacao existir mesmo na base,
+    estiver ativa, com link https .apk, versaoMinima > 0 e
+    timestamp recente (7 dias). Data-only alta prioridade
+    (titulo/texto nos data; a app cria a notificacao com
+    logo e FLAG_IMMUTABLE). Anti-duplicado por timestamp.
+    Tokens vem de dados/<uid>/fcmToken; salta banidos e a
+    conta oficial. Devolve (status_http, dict_json)."""
+    global _ultimo_push_atualizacao
+    if not _sa:
+        return 503, {"ok": False, "mensagem": "servidor sem Firebase"}
+    cfg = db.reference("config/atualizacao").get() or {}
+    if not isinstance(cfg, dict):
+        return 409, {"ok": False, "mensagem": "sem atualizacao"}
+    ativa = cfg.get("ativa")
+    if not (ativa is True or str(ativa).lower() in ("true", "1")):
+        return 409, {"ok": False, "mensagem": "atualizacao nao esta ativa"}
+    link = str(cfg.get("link") or "")
+    if not link.lower().startswith("https://") or ".apk" not in link.lower():
+        return 409, {"ok": False, "mensagem": "link de atualizacao invalido"}
+    try:
+        minima = int(float(cfg.get("versaoMinima") or 0))
+    except (TypeError, ValueError):
+        minima = 0
+    if minima <= 0:
+        return 409, {"ok": False, "mensagem": "versaoMinima invalida"}
+    ts = _premium_ms(cfg.get("timestamp"))
+    agora_ms = int(time.time() * 1000)
+    if ts <= 0 or agora_ms - ts > 7 * 86400000 or ts - agora_ms > 86400000:
+        return 409, {"ok": False, "mensagem": "atualizacao nao e recente"}
+    if _ultimo_push_atualizacao >= ts:
+        return 200, {"ok": True, "mensagem": "aviso atualizacao ja enviado"}
+    titulo = str(cfg.get("titulo") or "Nova atualização do MozPar")[:80]
+    dados_push = {
+        "tipo": "atualizacao",
+        "titulo": titulo,
+        "texto": "Toca para atualizar o MozPar.",
+        "novidades": str(cfg.get("novidades") or "")[:500],
+        "link": link[:500],
+        "versaoNome": str(cfg.get("versaoNome") or "")[:30],
+        "versaoMinima": str(minima),
+        "obrigatoria": "true" if (cfg.get("obrigatoria") is True
+            or str(cfg.get("obrigatoria")).lower() in ("true", "1"))
+            else "false",
+        "hash": str(cfg.get("hash") or "")[:80],
+        "timestamp": str(ts),
+    }
+    todos = db.reference("dados").get() or {}
+    tokens = []
+    if isinstance(todos, dict):
+        for uid, perfil in todos.items():
+            if uid == "mozpar_oficial" or not isinstance(perfil, dict):
+                continue
+            ban = perfil.get("ban")
+            if ban is True or str(ban).lower() in ("true", "1"):
+                continue
+            token = perfil.get("fcmToken")
+            if token and isinstance(token, str):
+                tokens.append(token)
+    enviados = 0
+    for i in range(0, len(tokens), 500):
+        lote = tokens[i:i + 500]
+        mensagem = messaging.MulticastMessage(
+            tokens=lote,
+            data=dados_push,
+            android=messaging.AndroidConfig(
+                priority="high", ttl=timedelta(days=3)),
+        )
+        try:
+            resposta = messaging.send_each_for_multicast(mensagem)
+            enviados += resposta.success_count
+        except Exception:
+            pass
+    _ultimo_push_atualizacao = ts
+    return 200, {"ok": True,
+                 "mensagem": f"aviso atualizacao enviado ({enviados})"}
+
+
 def _dentro_do_limite(ip):
     agora = time.time()
     recentes = [t for t in _pedidos.get(ip, []) if agora - t < 60]
@@ -857,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/chat", "/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-admin", "/notificar-premium", "/notificar-desbanido", "/pesquisar", "/responder-offline"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-admin", "/notificar-premium", "/notificar-desbanido", "/notificar-atualizacao", "/pesquisar", "/responder-offline"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -930,6 +1013,13 @@ class Handler(BaseHTTPRequestHandler):
                         400, {"ok": False, "mensagem": "uid invalido"})
                 try:
                     status, corpo = enviar_push_premium(uid)
+                except Exception:
+                    return self._responder_json(
+                        500, {"ok": False, "mensagem": "erro interno"})
+                return self._responder_json(status, corpo)
+            if self.path == "/notificar-atualizacao":
+                try:
+                    status, corpo = enviar_push_atualizacao()
                 except Exception:
                     return self._responder_json(
                         500, {"ok": False, "mensagem": "erro interno"})
