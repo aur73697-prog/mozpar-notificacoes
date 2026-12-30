@@ -64,6 +64,13 @@ Confirma em dados/<uid> que ban esta false e o timestamp e
 recente (ate 7 dias); le dados/<uid>/fcmToken e envia FCM
 conta desbanida (tipo "conta_desbanida"), prioridade alta.
 
+Endpoint POST /notificar-publicacao
+Corpo JSON: {"autorUid":"...","tipo":"story"|"feed","chave":"..."}
+Confirma publicacao real recente em dados/AUTOR/stories225/CHAVE ou
+dados/AUTOR/feed249/CHAVE e avisa so pessoas com conversa reciproca
+nao removida. Respeita bloqueios, banido e notificacoesMensagens.
+Push FCM data-only prioridade alta (tipo story/feed).
+
 Endpoint POST /notificar-online
 Corpo JSON: {"remetenteUid": "...", "timestamp": 1234567890}
 Confirma em dados/REMETENTE que online=true e ultimoAcesso ha menos
@@ -118,6 +125,7 @@ _ultimo_push_global = {}  # chaveMensagem -> timestamp ja enviado
 _ultimo_push_resposta_global = {}  # (destinatario, chaveAviso) -> timestamp
 _ultimo_push_gosto = {}  # (destinatario, remetente) -> timestamp ja enviado
 _ultimo_push_online = {}  # (remetente, destinatario) -> ultimo timestamp enviado
+_ultimo_push_publicacao256 = {}  # (tipo, autor, chave, destinatario) -> True
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -457,6 +465,100 @@ def enviar_push_online(remetente, timestamp):
         except Exception:
             continue
         _ultimo_push_online[chave] = timestamp
+        enviados += 1
+    if tentativas > 0 and enviados == 0:
+        return 502, {"ok": False, "enviados": 0}
+    return 200, {"ok": True, "enviados": enviados}
+
+
+def _verdade256(valor):
+    return valor is True or str(valor).lower() == "true" or str(valor) == "1"
+
+
+def enviar_push_publicacao256(autor, tipo, chave):
+    """Story/Feed novo: avisa so conversas reciprocas do autor."""
+    if not _sa:
+        return 503, {"ok": False, "enviados": 0}
+    no = "stories225" if tipo == "story" else "feed249"
+    campo_tempo = "hora" if tipo == "story" else "tempo"
+    pub = db.reference(f"dados/{autor}/{no}/{chave}").get()
+    if not isinstance(pub, dict) or not pub:
+        return 409, {"ok": False, "enviados": 0,
+                     "mensagem": "publicacao nao encontrada"}
+    texto = pub.get("texto")
+    if not isinstance(texto, str) or not texto.strip():
+        return 409, {"ok": False, "enviados": 0}
+    try:
+        ts = int(pub.get(campo_tempo) or 0)
+    except (TypeError, ValueError):
+        return 409, {"ok": False, "enviados": 0}
+    agora_ms = int(time.time() * 1000)
+    if ts <= 0 or ts > agora_ms + 300000 or agora_ms - ts > 6 * 3600000:
+        return 409, {"ok": False, "enviados": 0,
+                     "mensagem": "publicacao fora da janela"}
+    if _verdade256(db.reference(f"dados/{autor}/ban").get()):
+        return 409, {"ok": False, "enviados": 0,
+                     "mensagem": "autor banido"}
+    nome = str(db.reference(f"dados/{autor}/nome").get() or "MozPar")
+    foto = str(db.reference(f"dados/{autor}/avatar").get() or "")
+    conversas = db.reference(f"conversas/{autor}").get() or {}
+    if not isinstance(conversas, dict):
+        conversas = {}
+    enviados = 0
+    tentativas = 0
+    for destinatario, conversa in conversas.items():
+        if (destinatario == autor
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", destinatario)):
+            continue
+        if not isinstance(conversa, dict) or conversa.get("removida") is True:
+            continue
+        reciproca = db.reference(
+            f"conversas/{destinatario}/{autor}").get()
+        if (not isinstance(reciproca, dict)
+                or reciproca.get("removida") is True):
+            continue
+        chave_dup = (tipo, autor, chave, destinatario)
+        if _ultimo_push_publicacao256.get(chave_dup):
+            continue
+        if (_verdade256(db.reference(
+                f"bloqueios/{destinatario}/{autor}").get())
+                or _verdade256(db.reference(
+                    f"bloqueios/{autor}/{destinatario}").get())):
+            continue
+        if _verdade256(db.reference(f"dados/{destinatario}/ban").get()):
+            continue
+        cfg = db.reference(
+            f"dados/{destinatario}/configuracoes/"
+            "notificacoesMensagens").get()
+        if cfg is False or str(cfg).lower() == "false":
+            continue
+        token = db.reference(f"dados/{destinatario}/fcmToken").get()
+        if not isinstance(token, str) or not token.strip():
+            continue
+        mensagem = messaging.Message(
+            token=token,
+            data={
+                "tipo": tipo,
+                "remetenteUid": autor,
+                "destinatarioUid": destinatario,
+                "nome": nome,
+                "foto": foto,
+                "texto": texto.strip()[:200],
+                "chave": chave,
+                "timestamp": str(ts),
+            },
+            android=messaging.AndroidConfig(
+                priority="high", ttl=timedelta(hours=6)),
+        )
+        tentativas += 1
+        try:
+            messaging.send(mensagem)
+        except messaging.UnregisteredError:
+            db.reference(f"dados/{destinatario}/fcmToken").delete()
+            continue
+        except Exception:
+            continue
+        _ultimo_push_publicacao256[chave_dup] = True
         enviados += 1
     if tentativas > 0 and enviados == 0:
         return 502, {"ok": False, "enviados": 0}
@@ -940,7 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/chat", "/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-admin", "/notificar-premium", "/notificar-desbanido", "/notificar-atualizacao", "/pesquisar", "/responder-offline"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-publicacao", "/notificar-admin", "/notificar-premium", "/notificar-desbanido", "/notificar-atualizacao", "/pesquisar", "/responder-offline"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -975,6 +1077,24 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     return self._responder(500, "erro interno")
                 return self._responder(status, mensagem)
+            if self.path == "/notificar-publicacao":
+                autor = dados.get("autorUid")
+                tipo = dados.get("tipo")
+                chave = dados.get("chave")
+                if (not isinstance(autor, str)
+                        or not _UID.fullmatch(autor)
+                        or tipo not in ("story", "feed")
+                        or not isinstance(chave, str)
+                        or not _UID.fullmatch(chave)):
+                    return self._responder_json(
+                        400, {"ok": False, "mensagem": "pedido invalido"})
+                try:
+                    status, corpo = enviar_push_publicacao256(
+                        autor, tipo, chave)
+                except Exception:
+                    return self._responder_json(
+                        500, {"ok": False, "mensagem": "erro interno"})
+                return self._responder_json(status, corpo)
             if self.path == "/notificar-online":
                 remetente = dados.get("remetenteUid")
                 if (not isinstance(remetente, str)
