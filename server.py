@@ -71,6 +71,16 @@ dados/AUTOR/feed249/CHAVE e avisa so pessoas com conversa reciproca
 nao removida. Respeita bloqueios, banido e notificacoesMensagens.
 Push FCM data-only prioridade alta (tipo story/feed).
 
+Endpoint POST /notificar-feed-interacao
+Corpo JSON: {"remetenteUid":"...","destinatarioUid":"...",
+             "chave":"...","tipo":"gosto"|"comentario",
+             "chaveComentario":"..."}
+Confirma publicacao real do destinatario e gosto/comentario
+verdadeiro recente do remetente em avisos/feed249gosto_* ou
+avisos/feed249coment_*. Respeita bloqueios, banido e
+notificacoesMensagens. Push FCM data-only prioridade alta
+(tipo feed_gosto/feed_comentario), tocar abre a publicacao.
+
 Endpoint POST /notificar-online
 Corpo JSON: {"remetenteUid": "...", "timestamp": 1234567890}
 Confirma em dados/REMETENTE que online=true e ultimoAcesso ha menos
@@ -78,6 +88,21 @@ de 3 minutos; avisa os contactos com conversa reciproca nao removida
 (sem cooldown; anti-duplicado so da mesma entrada). Push data-only de prioridade alta
 Android para o token de cada contacto (tipo "online", com nome/foto).
 Resposta {"ok": true, "enviados": N}; 409 se nao estiver online.
+
+Endpoint POST /notificar-grupo
+Corpo {"remetenteUid","autoridadeUid","grupoId","timestamp"}.
+Confirma grupo/membro/mensagem real ou convite admin recente;
+push data-only tipo grupo para membros.
+
+Endpoint POST /apagar-foto-grupo
+So criador, grupo ja apagado, publicId exato do grupo;
+apaga foto no Cloudinary. Trocar foto usa public_id fixo
+com overwrite+invalidate, por isso nao acumula antigas.
+
+Endpoint POST /apagar-audio-expirado
+So dono, pendente confirmado e depois de 7 dias; apaga
+audio Cloudinary. limpar_audios_expirados262() e para
+cron Render aprovado, varre pendentes expirados.
 
 Seguranca (sem API key na app, de proposito):
 - Nao ha segredo embutido na app: qualquer chave dentro do APK pode
@@ -102,6 +127,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -126,6 +152,7 @@ _ultimo_push_resposta_global = {}  # (destinatario, chaveAviso) -> timestamp
 _ultimo_push_gosto = {}  # (destinatario, remetente) -> timestamp ja enviado
 _ultimo_push_online = {}  # (remetente, destinatario) -> ultimo timestamp enviado
 _ultimo_push_publicacao256 = {}  # (tipo, autor, chave, destinatario) -> True
+_ultimo_push_feed257 = {}  # (tipo, remetente, dono, chave, extra) -> True
 
 
 def enviar_push(remetente, destinatario, texto, timestamp):
@@ -565,6 +592,110 @@ def enviar_push_publicacao256(autor, tipo, chave):
     return 200, {"ok": True, "enviados": enviados}
 
 
+def enviar_push_feed_interacao257(remetente, destinatario, chave,
+                                  tipo, chave_comentario):
+    """Gosto/comentario no Feed: avisa so o dono da publicacao."""
+    if not _sa:
+        return 503, {"ok": False, "enviados": 0}
+    if remetente == destinatario:
+        return 200, {"ok": True, "enviados": 0}
+    pub = db.reference(
+        f"dados/{destinatario}/feed249/{chave}").get()
+    if not isinstance(pub, dict) or not pub:
+        return 409, {"ok": False, "enviados": 0,
+                     "mensagem": "publicacao nao encontrada"}
+    texto_pub = pub.get("texto")
+    if not isinstance(texto_pub, str) or not texto_pub.strip():
+        return 409, {"ok": False, "enviados": 0}
+    agora_ms = int(time.time() * 1000)
+    if tipo == "gosto":
+        valor = db.reference(
+            f"avisos/feed249gosto_{destinatario}_{chave}"
+            f"/vistos/{remetente}").get()
+        if isinstance(valor, bool) or not isinstance(
+                valor, (int, float)):
+            return 409, {"ok": False, "enviados": 0,
+                         "mensagem": "gosto nao encontrado"}
+        ts = int(valor)
+        texto = texto_pub.strip()
+        extra = str(ts)
+        tipo_push = "feed_gosto"
+    else:
+        comentario = db.reference(
+            f"avisos/feed249coment_{destinatario}_{chave}"
+            f"/vistos/{remetente}/{chave_comentario}").get()
+        if not isinstance(comentario, dict):
+            return 409, {"ok": False, "enviados": 0,
+                         "mensagem": "comentario nao encontrado"}
+        texto = comentario.get("texto")
+        if not isinstance(texto, str) or not texto.strip():
+            return 409, {"ok": False, "enviados": 0}
+        tempo = comentario.get("tempo")
+        if isinstance(tempo, bool) or not isinstance(
+                tempo, (int, float)):
+            return 409, {"ok": False, "enviados": 0}
+        ts = int(tempo)
+        texto = texto.strip()
+        extra = chave_comentario
+        tipo_push = "feed_comentario"
+    if ts <= 0 or ts > agora_ms + 300000 \
+            or agora_ms - ts > 6 * 3600000:
+        return 409, {"ok": False, "enviados": 0,
+                     "mensagem": "interacao fora da janela"}
+    chave_dup = (tipo, remetente, destinatario, chave, extra)
+    if _ultimo_push_feed257.get(chave_dup):
+        return 200, {"ok": True, "enviados": 0,
+                     "mensagem": "push ja enviado"}
+    if (_verdade256(db.reference(f"dados/{remetente}/ban").get())
+            or _verdade256(db.reference(
+                f"dados/{destinatario}/ban").get())):
+        return 200, {"ok": True, "enviados": 0}
+    if (_verdade256(db.reference(
+            f"bloqueios/{destinatario}/{remetente}").get())
+            or _verdade256(db.reference(
+                f"bloqueios/{remetente}/{destinatario}").get())):
+        return 200, {"ok": True, "enviados": 0}
+    cfg = db.reference(
+        f"dados/{destinatario}/configuracoes/"
+        "notificacoesMensagens").get()
+    if cfg is False or str(cfg).lower() == "false":
+        return 200, {"ok": True, "enviados": 0}
+    token = db.reference(
+        f"dados/{destinatario}/fcmToken").get()
+    if not isinstance(token, str) or not token.strip():
+        return 200, {"ok": True, "enviados": 0}
+    nome = str(db.reference(f"dados/{remetente}/nome").get()
+               or "MozPar")
+    foto = str(db.reference(f"dados/{remetente}/avatar").get()
+               or "")
+    mensagem = messaging.Message(
+        token=token,
+        data={
+            "tipo": tipo_push,
+            "remetenteUid": remetente,
+            "destinatarioUid": destinatario,
+            "donoUid": destinatario,
+            "nome": nome,
+            "foto": foto,
+            "texto": texto[:200],
+            "chave": chave,
+            "chaveComentario": chave_comentario or "",
+            "timestamp": str(ts),
+        },
+        android=messaging.AndroidConfig(
+            priority="high", ttl=timedelta(hours=6)),
+    )
+    try:
+        messaging.send(mensagem)
+    except messaging.UnregisteredError:
+        db.reference(f"dados/{destinatario}/fcmToken").delete()
+        return 200, {"ok": True, "enviados": 0}
+    except Exception:
+        return 502, {"ok": False, "enviados": 0}
+    _ultimo_push_feed257[chave_dup] = True
+    return 200, {"ok": True, "enviados": 1}
+
+
 _pedidos = {}  # ip -> [timestamps dos pedidos recentes]
 _UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # Chave segura de caminho Firebase: sem / . $ # [ ] nem controlos.
@@ -987,6 +1118,258 @@ def responder_chat(dados):
     return 200, {"resposta": _resposta_local_chat(mensagem), "modo": "local"}
 
 
+
+# ===== v262 GRUPOS + FOTO + AUDIOS 1 SEMANA =====
+# Publicado com aprovacao do Aurelio em 2027-01-01.
+# Push grupo data-only; apagar Cloudinary so depois de
+# confirmar grupo apagado/criador ou audio expirado/dono.
+_ultimo_push_grupo262 = {}
+SEMANA_MS = 7 * 24 * 60 * 60 * 1000
+
+
+def _cloudinary_apagar262(public_id, tipo_recurso):
+    cloud = os.environ.get(
+        "CLOUDINARY_CLOUD_NAME", "dcktju9fi").strip()
+    api_key = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    api_secret = os.environ.get(
+        "CLOUDINARY_API_SECRET", "").strip()
+    if not api_key or not api_secret:
+        return False, "cloudinary_nao_configurado"
+    ts = int(time.time())
+    parametros = {"invalidate": "true",
+                  "public_id": public_id,
+                  "timestamp": str(ts)}
+    texto = "&".join("{}={}".format(k, parametros[k])
+                     for k in sorted(parametros))
+    assinatura = hashlib.sha1(
+        (texto + api_secret).encode("utf-8")).hexdigest()
+    corpo = urllib.parse.urlencode({
+        "public_id": public_id, "invalidate": "true",
+        "api_key": api_key, "timestamp": ts,
+        "signature": assinatura}).encode("utf-8")
+    url = ("https://api.cloudinary.com/v1_1/" + cloud + "/"
+           + tipo_recurso + "/destroy")
+    pedido = urllib.request.Request(url, data=corpo,
+                                    method="POST")
+    try:
+        with urllib.request.urlopen(pedido, timeout=30) as r:
+            resposta = json.loads(
+                r.read().decode("utf-8") or "{}")
+    except Exception:
+        return False, "cloudinary_falhou"
+    resultado = str(resposta.get("result") or "")
+    return resultado in ("ok", "not found"), resultado
+
+
+def enviar_push_grupo262(remetente, autoridade, gid, timestamp):
+    if not _sa:
+        return 503, {"ok": False, "mensagem": "sem firebase"}
+    grupo = db.reference(
+        f"dados/{autoridade}/grupos262/{gid}").get()
+    if not isinstance(grupo, dict) or grupo.get("apagado"):
+        return 404, {"ok": False, "mensagem": "grupo nao existe"}
+    membros = grupo.get("membros") or {}
+    if not isinstance(membros, dict) or remetente not in membros:
+        return 403, {"ok": False, "mensagem": "nao e membro"}
+    if _verdade256(db.reference(
+            f"dados/{remetente}/ban").get()):
+        return 403, {"ok": False, "mensagem": "banido"}
+    # Mensagem real ou convite de admin/criador recente.
+    texto = None
+    mensagens = db.reference(
+        f"dados/{remetente}/grupos262mensagens/{gid}").get() or {}
+    if isinstance(mensagens, dict):
+        for msg in mensagens.values():
+            try:
+                criado = int(msg.get("criadoEm") or 0) if isinstance(msg, dict) else 0
+            except (TypeError, ValueError):
+                criado = 0
+            if criado == int(timestamp):
+                texto = str(msg.get("texto") or
+                            "Mensagem nova no grupo")
+                break
+    if texto is None:
+        papel = (membros.get(remetente) or {}).get("papel")
+        agora_ms = int(time.time() * 1000)
+        if papel not in ("criador", "admin") or abs(
+                agora_ms - int(timestamp)) > 10 * 60 * 1000:
+            return 404, {"ok": False,
+                         "mensagem": "mensagem nao confirmada"}
+        texto = "Foste adicionado a este grupo"
+    nome_grupo = str(grupo.get("nome") or "Grupo MozPar")
+    nome_rem = str(db.reference(
+        f"dados/{remetente}/nome").get() or "Alguem")
+    enviados = 0
+    for destinatario in list(membros.keys())[:200]:
+        if destinatario == remetente:
+            continue
+        chave_dup = (gid, destinatario, int(timestamp))
+        if chave_dup in _ultimo_push_grupo262:
+            continue
+        if _verdade256(db.reference(
+                f"dados/{destinatario}/ban").get()):
+            continue
+        cfg = db.reference(
+            f"dados/{destinatario}/configuracoes/"
+            "notificacoesMensagens").get()
+        if cfg is False or str(cfg).lower() == "false":
+            continue
+        token = db.reference(
+            f"dados/{destinatario}/fcmToken").get()
+        if not isinstance(token, str) or not token.strip():
+            continue
+        mensagem = messaging.Message(
+            token=token.strip(),
+            data={
+                "tipo": "grupo",
+                "remetenteUid": remetente,
+                "destinatarioUid": destinatario,
+                "grupoId": gid,
+                "autoridadeUid": autoridade,
+                "nome": nome_grupo,
+                # v269: campos claros para a app montar
+                # UMA so notificacao por grupo:
+                # titulo "Nova mensagem no grupo <nomeGrupo>",
+                # texto "<remetenteNome>: <mensagem>".
+                # nome/texto ficam por compatibilidade.
+                "nomeGrupo": nome_grupo,
+                "remetenteNome": nome_rem,
+                "texto": (nome_rem + ": " + texto)[:200],
+                "timestamp": str(int(timestamp)),
+            },
+            android=messaging.AndroidConfig(
+                priority="high", ttl=timedelta(hours=6)),
+        )
+        try:
+            messaging.send(mensagem)
+        except messaging.UnregisteredError:
+            db.reference(
+                f"dados/{destinatario}/fcmToken").delete()
+            continue
+        except Exception:
+            continue
+        _ultimo_push_grupo262[chave_dup] = True
+        enviados += 1
+    return 200, {"ok": True, "enviados": enviados}
+
+
+def apagar_foto_grupo262(dados):
+    uid = str(dados.get("uid") or "")
+    autoridade = str(dados.get("autoridadeUid") or "")
+    gid = str(dados.get("grupoId") or "")
+    public_id = str(dados.get("publicId") or "")
+    if not (_UID.fullmatch(uid) and _UID.fullmatch(autoridade)
+            and _UID.fullmatch(gid)):
+        return 400, {"ok": False, "mensagem": "pedido invalido"}
+    esperado = "mozpar/perfil/grupo262_" + gid
+    if public_id != esperado:
+        return 400, {"ok": False, "mensagem": "publicId errado"}
+    grupo = db.reference(
+        f"dados/{autoridade}/grupos262/{gid}").get()
+    if not isinstance(grupo, dict):
+        return 404, {"ok": False, "mensagem": "grupo nao existe"}
+    if str(grupo.get("criador") or "") != uid:
+        return 403, {"ok": False, "mensagem": "so criador"}
+    if not grupo.get("apagado"):
+        return 409, {"ok": False,
+                     "mensagem": "grupo ainda nao apagado"}
+    ok, resultado = _cloudinary_apagar262(public_id, "image")
+    if ok:
+        db.reference(
+            f"dados/{uid}/grupos262fotoapagar/{gid}").delete()
+    return (200 if ok else 502), {"ok": ok,
+                                  "resultado": resultado}
+
+
+def apagar_audio_expirado262(dados):
+    uid = str(dados.get("uid") or "")
+    public_id = str(dados.get("publicId") or "")
+    try:
+        expira = int(dados.get("expiraEm") or 0)
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "mensagem": "expiraEm invalido"}
+    agora_ms = int(time.time() * 1000)
+    if expira <= 0 or agora_ms < expira:
+        return 409, {"ok": False,
+                     "mensagem": "audio ainda nao expirou"}
+    if not _UID.fullmatch(uid) or not public_id.startswith("mozpar/audio/" + uid + "/"):
+        return 400, {"ok": False, "mensagem": "publicId errado"}
+    # Confirmar pendente do dono com mesma expiracao.
+    pendentes = db.reference(
+        f"dados/{uid}/audios262pendentes").get() or {}
+    confirmado = False
+    if isinstance(pendentes, dict):
+        for pend in pendentes.values():
+            if isinstance(pend, dict) and str(
+                    pend.get("audioPublicId") or "") == public_id \
+                    and str(pend.get("audioExpiraEm") or "") == str(expira):
+                confirmado = True
+                break
+    if not confirmado:
+        return 404, {"ok": False,
+                     "mensagem": "pendente nao confirmado"}
+    ok, resultado = _cloudinary_apagar262(public_id, "video")
+    return (200 if ok else 502), {"ok": ok,
+                                  "resultado": resultado}
+
+
+def limpar_audios_expirados262(limite=200):
+    """Varre pendentes expirados e apaga.
+    Nunca apaga antes de audioExpiraEm (7 dias)."""
+    if not _sa:
+        return {"ok": False, "apagados": 0}
+    agora_ms = int(time.time() * 1000)
+    apagados = 0
+    todos = db.reference("dados").get() or {}
+    if not isinstance(todos, dict):
+        return {"ok": True, "apagados": 0}
+    for uid, perfil in list(todos.items()):
+        if apagados >= limite or not isinstance(perfil, dict):
+            continue
+        pendentes = perfil.get("audios262pendentes") or {}
+        if not isinstance(pendentes, dict):
+            continue
+        for chave, pend in list(pendentes.items()):
+            if apagados >= limite or not isinstance(pend, dict):
+                continue
+            try:
+                expira = int(pend.get("audioExpiraEm") or 0)
+            except (TypeError, ValueError):
+                continue
+            public_id = str(pend.get("audioPublicId") or "")
+            if expira <= 0 or agora_ms < expira:
+                continue
+            if not public_id.startswith(
+                    "mozpar/audio/" + uid + "/"):
+                continue
+            ok, _r = _cloudinary_apagar262(public_id, "video")
+            if not ok:
+                continue
+            # Marcar mensagem: grupo ou privado.
+            gid = str(pend.get("grupoId") or "")
+            mid = str(pend.get("mensagemId") or "")
+            chat_id = str(pend.get("chatId") or "")
+            try:
+                if gid and mid:
+                    db.reference(
+                        f"dados/{uid}/grupos262mensagens/"
+                        f"{gid}/{mid}").update({
+                            "audioApagado": True,
+                            "audioUrl": ""})
+                elif chat_id and mid:
+                    db.reference(
+                        f"chats/{chat_id}/mensagens/{mid}"
+                    ).update({"audioApagado": True,
+                              "audioUrl": ""})
+                db.reference(
+                    f"dados/{uid}/audios262pendentes/{chave}"
+                ).delete()
+            except Exception:
+                pass
+            apagados += 1
+    return {"ok": True, "apagados": apagados}
+
+
 class Handler(BaseHTTPRequestHandler):
     def _responder(self, status, texto):
         corpo = json.dumps({"ok": status < 300, "mensagem": texto}).encode()
@@ -1042,7 +1425,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self.path not in ("/chat", "/notificar", "/notificar-chamada",
-                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-publicacao", "/notificar-admin", "/notificar-premium", "/notificar-desbanido", "/notificar-atualizacao", "/pesquisar", "/responder-offline"):
+                             "/notificar-reacao", "/assinar-foto", "/assinar-audio", "/notificar-global", "/notificar-resposta-global", "/notificar-gosto", "/notificar-online", "/notificar-publicacao", "/notificar-feed-interacao", "/notificar-admin", "/notificar-premium", "/notificar-desbanido", "/notificar-atualizacao", "/pesquisar", "/responder-offline", "/notificar-grupo", "/apagar-foto-grupo", "/apagar-audio-expirado"):
             return self._responder(404, "nao encontrado")
         if not _dentro_do_limite(self.client_address[0]):
             return self._responder(429, "demasiados pedidos, tenta depois")
@@ -1055,6 +1438,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self._responder(400, "pedido invalido")
             if self.path in ("/chat", "/pesquisar", "/responder-offline"):
                 status, corpo = responder_offline(dados) if self.path == "/responder-offline" else responder_pesquisa(dados) if self.path == "/pesquisar" else responder_chat(dados)
+                return self._responder_json(status, corpo)
+            if self.path in ("/notificar-grupo",
+                             "/apagar-foto-grupo",
+                             "/apagar-audio-expirado"):
+                try:
+                    if self.path == "/notificar-grupo":
+                        remetente = str(dados.get("remetenteUid") or "")
+                        autoridade = str(dados.get("autoridadeUid") or "")
+                        gid = str(dados.get("grupoId") or "")
+                        ts = dados.get("timestamp")
+                        if (not _UID.fullmatch(remetente)
+                                or not _UID.fullmatch(autoridade)
+                                or not _UID.fullmatch(gid)
+                                or isinstance(ts, bool)
+                                or not isinstance(ts, int)):
+                            return self._responder_json(
+                                400, {"ok": False})
+                        status, corpo = enviar_push_grupo262(
+                            remetente, autoridade, gid, ts)
+                    elif self.path == "/apagar-foto-grupo":
+                        status, corpo = apagar_foto_grupo262(dados)
+                    else:
+                        status, corpo = apagar_audio_expirado262(dados)
+                except Exception:
+                    return self._responder_json(
+                        500, {"ok": False, "mensagem": "erro interno"})
                 return self._responder_json(status, corpo)
             if self.path == "/assinar-foto":
                 status, corpo = assinar_foto(dados)
@@ -1091,6 +1500,34 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     status, corpo = enviar_push_publicacao256(
                         autor, tipo, chave)
+                except Exception:
+                    return self._responder_json(
+                        500, {"ok": False, "mensagem": "erro interno"})
+                return self._responder_json(status, corpo)
+            if self.path == "/notificar-feed-interacao":
+                remetente = dados.get("remetenteUid")
+                destinatario = dados.get("destinatarioUid")
+                chave = dados.get("chave")
+                tipo = dados.get("tipo")
+                chave_comentario = dados.get("chaveComentario") or ""
+                if (not isinstance(remetente, str)
+                        or not _UID.fullmatch(remetente)
+                        or not isinstance(destinatario, str)
+                        or not _UID.fullmatch(destinatario)
+                        or not isinstance(chave, str)
+                        or not _UID.fullmatch(chave)
+                        or tipo not in ("gosto", "comentario")
+                        or not isinstance(chave_comentario, str)
+                        or (tipo == "comentario"
+                            and not _UID.fullmatch(chave_comentario))
+                        or (chave_comentario
+                            and not _UID.fullmatch(chave_comentario))):
+                    return self._responder_json(
+                        400, {"ok": False, "mensagem": "pedido invalido"})
+                try:
+                    status, corpo = enviar_push_feed_interacao257(
+                        remetente, destinatario, chave, tipo,
+                        chave_comentario)
                 except Exception:
                     return self._responder_json(
                         500, {"ok": False, "mensagem": "erro interno"})
@@ -2016,6 +2453,22 @@ def responder_offline(dados):
 
 
 
+def _limpeza_audios_periodica():
+    # Apaga audios Cloudinary expirados (7 dias) sem bloquear pedidos.
+    # Render gratis dorme sem uso; a limpeza corre quando o servico acorda.
+    import threading as _threading
+    def _ciclo():
+        while True:
+            time.sleep(600)
+            try:
+                limpar_audios_expirados262()
+            except Exception:
+                pass
+            time.sleep(6 * 3600)
+    _threading.Thread(target=_ciclo, daemon=True).start()
+
+
 if __name__ == "__main__":
     porta = int(os.environ.get("PORT", "10000"))
+    _limpeza_audios_periodica()
     ThreadingHTTPServer(("0.0.0.0", porta), Handler).serve_forever()
